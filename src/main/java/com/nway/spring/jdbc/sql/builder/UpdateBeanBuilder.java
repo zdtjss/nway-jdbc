@@ -20,6 +20,11 @@ public class UpdateBeanBuilder extends SqlBuilder<UpdateBeanBuilder> {
     private final List<Object> setsParam = new ArrayList<>();
     protected final List<String> columnNameList = new ArrayList<>();
     private final Object obj;
+    private boolean inited = false;
+    /**
+     * getSql() 结果缓存，保证多次调用幂等
+     */
+    private String cachedSql;
 
     public UpdateBeanBuilder(Object obj) {
         super(obj.getClass());
@@ -45,6 +50,10 @@ public class UpdateBeanBuilder extends SqlBuilder<UpdateBeanBuilder> {
     }
 
     private void init() {
+        if (inited) {
+            return;
+        }
+        inited = true;
         EntityInfo entityInfo = SqlBuilderUtils.getEntityInfo(beanClass);
         List<String> columnList = getColumnNameList(entityInfo);
         Map<String, ColumnInfo> columnMap = entityInfo.getColumnMap().values().stream().collect(Collectors.toMap(ColumnInfo::getColumnName, Function.identity()));
@@ -76,16 +85,24 @@ public class UpdateBeanBuilder extends SqlBuilder<UpdateBeanBuilder> {
 
     @Override
     public String getSql() {
+        if (cachedSql != null) {
+            return cachedSql;
+        }
         init();
-        StringBuilder sql = new StringBuilder();
+        StringBuilder sql = new StringBuilder(128);
         sql.append("update ").append(getTableName()).append(" set ")
                 .append(String.join(",", sets)).append(super.getSql());
-        return sql.toString();
+        cachedSql = sql.toString();
+        return cachedSql;
     }
 
     @Override
     public List<Object> getParam() {
-        setsParam.addAll(super.getParam());
-        return setsParam;
+        init();
+        // 返回新建列表，避免多次调用时 where 参数重复追加
+        List<Object> result = new ArrayList<>(setsParam.size() + super.getParam().size());
+        result.addAll(setsParam);
+        result.addAll(super.getParam());
+        return result;
     }
 }

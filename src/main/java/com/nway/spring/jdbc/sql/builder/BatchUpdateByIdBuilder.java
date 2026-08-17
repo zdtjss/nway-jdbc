@@ -23,6 +23,10 @@ public class BatchUpdateByIdBuilder implements ISqlBuilder {
     private List<String> columnNameList = new ArrayList<>();
     protected Class beanClass;
     private String tableName;
+    /**
+     * getSql() 结果缓存，保证多次调用幂等（构建过程会向 param 追加主键与权限参数）
+     */
+    private String cachedSql;
 
     public BatchUpdateByIdBuilder(Class<?> beanClass) {
         this.beanClass = beanClass;
@@ -80,6 +84,9 @@ public class BatchUpdateByIdBuilder implements ISqlBuilder {
 
     @Override
     public String getSql() {
+        if (cachedSql != null) {
+            return cachedSql;
+        }
 
         StringBuilder sql = new StringBuilder();
 
@@ -123,7 +130,8 @@ public class BatchUpdateByIdBuilder implements ISqlBuilder {
                 }
             }
         }
-        return sql.toString();
+        cachedSql = sql.toString();
+        return cachedSql;
     }
 
     @Override

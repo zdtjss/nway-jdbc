@@ -29,6 +29,10 @@ public class BatchUpdateBuilder implements ISqlBuilder {
     private final List<Object> param = new ArrayList<>();
     protected final List<String> columnNameList = new ArrayList<>();
     protected final List<CondExp> whereCondList = new ArrayList<>();
+    /**
+     * getSql() 结果缓存，保证多次调用幂等（makeSqlParam 会向 param 累积数据）
+     */
+    private String cachedSql;
 
     public BatchUpdateBuilder(Class<?> beanClass) {
         this.beanClass = beanClass;
@@ -59,6 +63,9 @@ public class BatchUpdateBuilder implements ISqlBuilder {
 
     @Override
     public String getSql() {
+        if (cachedSql != null) {
+            return cachedSql;
+        }
 
         // 组织sql参数
         makeSqlParam();
@@ -107,7 +114,8 @@ public class BatchUpdateBuilder implements ISqlBuilder {
                 }
             }
         }
-        return sql.toString();
+        cachedSql = sql.toString();
+        return cachedSql;
     }
 
     @Override

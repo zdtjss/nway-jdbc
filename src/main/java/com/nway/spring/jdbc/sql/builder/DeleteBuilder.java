@@ -11,6 +11,11 @@ import java.util.Optional;
 
 public class DeleteBuilder extends SqlBuilder<DeleteBuilder> {
 
+    /**
+     * getSql() 结果缓存，保证多次调用幂等（逻辑删除分支会向 param 头部插入参数）
+     */
+    private String cachedSql;
+
     public DeleteBuilder(Class<?> beanClass) {
         super(beanClass);
     }
@@ -22,6 +27,9 @@ public class DeleteBuilder extends SqlBuilder<DeleteBuilder> {
 
     @Override
     public String getSql() {
+        if (cachedSql != null) {
+            return cachedSql;
+        }
         Optional<ColumnInfo> logicDelField = getLogicDelField();
         if (logicDelField.isPresent()) {
             ColumnInfo columnInfo = logicDelField.get();
@@ -33,9 +41,11 @@ public class DeleteBuilder extends SqlBuilder<DeleteBuilder> {
                     .append(getTableName())
                     .append(" set ").append(columnInfo.getColumnName()).append(" = ?")
                     .append(super.getSql());
-            return sql.toString();
+            cachedSql = sql.toString();
+            return cachedSql;
         }
-        return "delete from " + getTableName() + " " + super.getSql();
+        cachedSql = "delete from " + getTableName() + " " + super.getSql();
+        return cachedSql;
     }
 
     private Optional<ColumnInfo> getLogicDelField() {

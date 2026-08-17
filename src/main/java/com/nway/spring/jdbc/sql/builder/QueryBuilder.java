@@ -5,6 +5,7 @@ import com.nway.spring.jdbc.sql.SqlType;
 import com.nway.spring.jdbc.sql.function.SFunction;
 import com.nway.spring.jdbc.sql.meta.EntityInfo;
 import com.nway.spring.jdbc.sql.meta.MultiValueColumnInfo;
+import com.nway.spring.jdbc.sql.permission.WhereCondition;
 
 import java.util.*;
 import java.util.function.Consumer;
@@ -18,6 +19,10 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
     private final List<String> excludeColumns = new ArrayList<>();
     private final List<String> multiValColumn = new ArrayList<>();
     private final Map<String, Collection<?>> selectMultiParamMap = new LinkedHashMap<>();
+    /**
+     * getSql() 结果缓存，保证多次调用幂等（构建过程会向 where/param 追加条件）
+     */
+    private String cachedSql;
 
     public QueryBuilder(Class<?> beanClass) {
         super(beanClass);
@@ -180,7 +185,10 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
 
     @Override
     public String getSql() {
-        return getSelectStmt() + super.getSql();
+        if (cachedSql == null) {
+            cachedSql = getSelectStmt() + super.getSql();
+        }
+        return cachedSql;
     }
 
     private String getSelectStmt() {
@@ -208,15 +216,27 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
             List<MultiValueColumnInfo> multiValueList = SqlBuilderUtils.getEntityInfo(getBeanClass()).getMultiValue();
             Map<String, MultiValueColumnInfo> mvColMap = multiValueList.stream().collect(Collectors.toMap(MultiValueColumnInfo::getColumnName, Function.identity()));
 
-            int current = 0;
+            // 主表别名，exists 子查询中引用
+            sql.append(" t0");
+            String mainIdColumn = SqlBuilderUtils.getIdName(getBeanClass());
+            int aliasIdx = 1;
             for (Map.Entry<String, Collection<?>> entry : selectMultiParamMap.entrySet()) {
-                int next = current + 1;
-                String curAlias = "t" + current;
-                String nextAlias = "t" + next;
+                String alias = "t" + aliasIdx++;
                 MultiValueColumnInfo multiValueColumnInfo = mvColMap.get(entry.getKey());
-                sql.append(" ").append(curAlias).append(" left join ")
-                        .append(multiValueColumnInfo.getTable()).append(" ").append(nextAlias).append(" on ").append(curAlias).append('.').append(SqlBuilderUtils.getIdName(getBeanClass())).append(" = ").append(nextAlias).append('.').append(multiValueColumnInfo.getFk());
-                super.in(nextAlias + "." + entry.getKey(), entry.getValue());
+                StringBuilder exists = new StringBuilder(64)
+                        .append("exists (select 1 from ").append(multiValueColumnInfo.getTable()).append(' ').append(alias)
+                        .append(" where ").append(alias).append('.').append(multiValueColumnInfo.getFk())
+                        .append(" = t0.").append(mainIdColumn)
+                        .append(" and ").append(alias).append('.').append(entry.getKey()).append(" in (");
+                int paramSize = entry.getValue().size();
+                for (int i = 0; i < paramSize; i++) {
+                    exists.append('?');
+                    if (i < paramSize - 1) {
+                        exists.append(',');
+                    }
+                }
+                exists.append("))");
+                appendCondition(new WhereCondition(exists.toString(), entry.getValue()));
             }
         }
 

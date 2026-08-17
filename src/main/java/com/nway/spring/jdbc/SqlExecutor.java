@@ -25,7 +25,6 @@ import com.nway.spring.jdbc.sql.SqlType;
 import com.nway.spring.jdbc.sql.builder.*;
 import com.nway.spring.jdbc.sql.fill.incrementer.IdWorker;
 import com.nway.spring.jdbc.sql.function.SFunction;
-import com.nway.spring.jdbc.sql.meta.ColumnInfo;
 import com.nway.spring.jdbc.sql.meta.MultiValueColumnInfo;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -169,6 +168,9 @@ public class SqlExecutor implements InitializingBean {
      */
     @SafeVarargs
     public final <T, R> int batchUpdateById(List<?> objs, SFunction<T, R>... columns) {
+        if (objs == null || objs.isEmpty()) {
+            return 0;
+        }
         Class<?> beanClass = objs.get(0).getClass();
         String[] columnArr = Arrays.stream(columns)
                 .map(column -> SqlBuilderUtils.getColumn(beanClass, column)).toArray(String[]::new);
@@ -352,7 +354,8 @@ public class SqlExecutor implements InitializingBean {
      */
     public <T> T queryFirst(ISqlBuilder sqlBuilder) throws DataAccessException {
         String sql = sqlBuilder.getSql();
-        List<Object> params = Optional.ofNullable(sqlBuilder.getParam()).orElse(new ArrayList<>());
+        // 拷贝参数，避免分页参数污染 builder 内部的 param 列表
+        List<Object> params = new ArrayList<>(Optional.ofNullable(sqlBuilder.getParam()).orElseGet(ArrayList::new));
         PageDialect pageDialect = paginationSupport.buildPaginationSql(sql, 1, 1);
         params.add(pageDialect.getFirstParam());
         params.add(pageDialect.getSecondParam());
@@ -375,7 +378,8 @@ public class SqlExecutor implements InitializingBean {
      */
     public <T> T queryOne(ISqlBuilder sqlBuilder) throws DataAccessException {
         String sql = sqlBuilder.getSql();
-        List<Object> params = Optional.ofNullable(sqlBuilder.getParam()).orElse(new ArrayList<>());
+        // 拷贝参数，避免分页参数污染 builder 内部的 param 列表
+        List<Object> params = new ArrayList<>(Optional.ofNullable(sqlBuilder.getParam()).orElseGet(ArrayList::new));
         // 最多查询2条  是为了提高性能的同时  当有多条符合条件时 程序可以抛出异常
         PageDialect pageDialect = paginationSupport.buildPaginationSql(sql, 1, 2);
         params.add(pageDialect.getFirstParam());
@@ -404,6 +408,8 @@ public class SqlExecutor implements InitializingBean {
 
     /**
      * 查询列表数据后根据 key 的取值做map映射
+     * <p>
+     * 注意：当 key 重复时保留先出现的记录
      *
      * @param queryBuilder
      * @param key          返回值的key
@@ -413,7 +419,7 @@ public class SqlExecutor implements InitializingBean {
      */
     public <T, R> Map<R, T> queryListMap(ISqlBuilder queryBuilder, Function<T, R> key) {
         List<T> dataList = queryList(queryBuilder);
-        return dataList.stream().collect(Collectors.toMap(key, Function.identity()));
+        return dataList.stream().collect(Collectors.toMap(key, Function.identity(), (first, second) -> first));
     }
 
     public <T> List<T> queryList(Collection<? extends Serializable> ids, Class<T> type) {
@@ -423,6 +429,8 @@ public class SqlExecutor implements InitializingBean {
 
     /**
      * 查询列表数据后根据 key 的取值做map映射
+     * <p>
+     * 注意：当 key 重复时保留先出现的记录
      *
      * @param ids
      * @param type
@@ -433,7 +441,7 @@ public class SqlExecutor implements InitializingBean {
      */
     public <T, R> Map<R, T> queryListMap(Collection<? extends Serializable> ids, Class<T> type, Function<T, R> key) {
         List<T> dataList = queryList(ids, type);
-        return dataList.stream().collect(Collectors.toMap(key, Function.identity()));
+        return dataList.stream().collect(Collectors.toMap(key, Function.identity(), (first, second) -> first));
     }
 
     /**
@@ -491,8 +499,9 @@ public class SqlExecutor implements InitializingBean {
 
         if (totalCount != 0) {
             PageDialect pageDialect = paginationSupport.buildPaginationSql(sql, page, pageSize);
-            Object[] realParam = new Object[params.length + 2];
-            System.arraycopy(params, 0, realParam, 0, params.length);
+            int paramsLength = params == null ? 0 : params.length;
+            Object[] realParam = new Object[paramsLength + 2];
+            System.arraycopy(params == null ? new Object[0] : params, 0, realParam, 0, paramsLength);
             realParam[realParam.length - 2] = pageDialect.getFirstParam();
             realParam[realParam.length - 1] = pageDialect.getSecondParam();
             item = queryList(pageDialect.getSql(), beanClass, realParam);
@@ -646,28 +655,30 @@ public class SqlExecutor implements InitializingBean {
      * 匹配到 “ distinct ” 即可
      *
      * @param sql
-     * @return
+     * @return “ distinct ” 的起始位置，不存在时返回 -1
      */
     private int indexOfDistinct(String sql, int end) {
-        int idx = -1;
         char[] disChar = new char[]{'i', 's', 't', 'i', 'n', 'c', 't', ' '};
 
         char[] sqlChars = sql.toCharArray();
-        outer:
         // select 之后
         for (int i = 6; i < end; i++) {
             // select distinct id from abc
             if (i + 10 < end && sqlChars[i] == ' ' && sqlChars[i + 1] == 'd') {
-                // 继续匹配 instinct
+                // 匹配 “ distinct ”，完全匹配时返回其位置
+                boolean matched = true;
                 for (int n = 0; n < disChar.length; n++) {
                     if (sqlChars[i + n + 2] != disChar[n]) {
-                        idx = i + n;
-                        break outer;
+                        matched = false;
+                        break;
                     }
+                }
+                if (matched) {
+                    return i;
                 }
             }
         }
-        return idx;
+        return -1;
     }
 
     private void initPaginationSupport() {
@@ -801,9 +812,6 @@ public class SqlExecutor implements InitializingBean {
         }
         Class<T> type = queryBuilder.getBeanClass();
         List<MultiValueColumnInfo> multiValueList = SqlBuilderUtils.getEntityInfo(type).getMultiValue();
-        if (CollectionUtils.isEmpty(multiValColumn)) {
-            multiValColumn = multiValueList.stream().map(ColumnInfo::getColumnName).collect(Collectors.toList());
-        }
         if (!multiValueList.isEmpty()) {
             for (MultiValueColumnInfo columnInfo : multiValueList) {
                 String columnName = columnInfo.getColumnName();
@@ -916,22 +924,25 @@ public class SqlExecutor implements InitializingBean {
                     .append(" (").append(columnInfo.getKey()).append(",").append(columnInfo.getFk())
                     .append(",").append(columnName).append(",").append(columnInfo.getIdx()).append(") values (?,?,?,?)");
 
+            // 聚合所有分组的数据，一次 batchUpdate 提交，减少数据库往返
+            List<Object[]> allRows = new ArrayList<>();
             for (Map.Entry<Object, List<Object>> entry : data.entrySet()) {
                 Collection<Object> entryValue = entry.getValue();
                 // 空集合不操作  意思是empty集合是被删除的字段
                 if (entryValue.isEmpty()) {
                     continue;
                 }
-                List<Object[]> rows = new ArrayList<>(entryValue.size());
                 int idx = 0;
                 for (Object bizVal : entryValue) {
-                    rows.add(new Object[]{IdWorker.getId(), entry.getKey(), bizVal, ++idx});
+                    allRows.add(new Object[]{IdWorker.getId(), entry.getKey(), bizVal, ++idx});
                 }
+            }
+            if (!allRows.isEmpty()) {
                 if (logger.isDebugEnabled()) {
                     logger.debug("sql = " + insertSql);
-                    logger.debug("params = " + objToStr(rows));
+                    logger.debug("params = " + objToStr(allRows));
                 }
-                jdbcTemplate.batchUpdate(insertSql.toString(), rows);
+                jdbcTemplate.batchUpdate(insertSql.toString(), allRows);
             }
         }
     }

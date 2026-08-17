@@ -15,10 +15,13 @@ import java.util.stream.Collectors;
 public class InsertBuilder implements ISqlBuilder {
 
     private final List<String> columns = new ArrayList<>();
-    private final StringBuilder sql = new StringBuilder();
     private final List<Object> param = new ArrayList<>();
     private final Class beanClass;
     private String tableName;
+    /**
+     * getSql() 结果缓存，保证多次调用幂等
+     */
+    private String cachedSql;
 
     public InsertBuilder(Class<?> beanClass) {
         this.beanClass = beanClass;
@@ -41,13 +44,18 @@ public class InsertBuilder implements ISqlBuilder {
 
     @Override
     public String getSql() {
+        if (cachedSql != null) {
+            return cachedSql;
+        }
+        StringBuilder sql = new StringBuilder(64);
         sql.append("insert into ")
                 .append(getTableName()).append(" (")
                 .append(String.join(",", columns))
                 .append(") values (")
                 .append(columns.stream().map(e -> "?").collect(Collectors.joining(",")))
                 .append(")");
-        return sql.toString();
+        cachedSql = sql.toString();
+        return cachedSql;
     }
 
     @Override

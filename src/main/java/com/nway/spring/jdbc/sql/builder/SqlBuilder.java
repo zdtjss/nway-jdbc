@@ -45,6 +45,11 @@ public abstract class SqlBuilder<X extends SqlBuilder<X>> implements ISqlBuilder
      */
     protected boolean ignorePower = false;
 
+    /**
+     * 权限条件是否已初始化（getSql 可能被多次调用，权限条件只追加一次）
+     */
+    private boolean permissionInited = false;
+
     protected final X thisObj = (X) this;
 
     protected SqlBuilder(Class beanClass) {
@@ -590,6 +595,9 @@ public abstract class SqlBuilder<X extends SqlBuilder<X>> implements ISqlBuilder
         } catch (Exception e) {
             throw new SqlBuilderException(e);
         }
+        // 继承无效值忽略策略，保证嵌套 and()/or() 与外层条件行为一致
+        lq.ignoreInvalid = this.ignoreInvalid;
+        lq.ignoreInvalidDeep = this.ignoreInvalidDeep;
         return lq;
     }
 
@@ -745,6 +753,10 @@ public abstract class SqlBuilder<X extends SqlBuilder<X>> implements ISqlBuilder
     }
 
     protected void initPermission() {
+        if (permissionInited) {
+            return;
+        }
+        permissionInited = true;
         EntityInfo entityInfo = SqlBuilderUtils.getEntityInfo(beanClass);
         for (ColumnInfo columnInfo : entityInfo.getColumnMap().values()) {
             if (columnInfo.getPermissionStrategy().getClass() == NonePermissionStrategy.class) {
