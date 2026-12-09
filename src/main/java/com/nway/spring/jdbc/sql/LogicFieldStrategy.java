@@ -11,7 +11,8 @@ public class LogicFieldStrategy implements FillStrategy, PermissionStrategy {
 
     @Override
     public boolean isSupport(SqlType sqlType) {
-        return true;
+        // SELECT 不需要填充，避免查询后做无意义的读改写
+        return SqlType.INSERT == sqlType || SqlType.UPDATE == sqlType || SqlType.DELETE == sqlType;
     }
 
     @Override

@@ -350,7 +350,7 @@ class SqlExecutorTest {
 
     @Test
     void count() {
-        int count = sqlExecutor.count(SQL.query(ExampleEntity.class));
+        long count = sqlExecutor.count(SQL.query(ExampleEntity.class));
         Assertions.assertTrue(count > 0);
         count = sqlExecutor.count(SQL.query(ExampleEntity.class).eq(ExampleEntity::getString, UUID.randomUUID().toString()));
         Assertions.assertEquals(0, count);
@@ -573,7 +573,7 @@ class SqlExecutorTest {
     @Test
     public void updateSqlTest() {
 
-        UpdateBuilder sqlBuilder = SQL.update(ExampleEntity.class);
+        UpdateBuilder sqlBuilder = SQL.update(ExampleEntity.class).allowFullTable(true);
         sqlBuilder.ignoreInvalid(true);
         sqlBuilder.set(ExampleEntity::getString, null)
                 .set(ExampleEntity::getId, 0);

@@ -31,7 +31,7 @@ class PostSelect {
             try {
                 for (ColumnInfo column : columns) {
                     Object newVal = SqlBuilderUtils.getColumnValue(column, obj, SqlType.SELECT);
-                    column.getReadMethod().set(obj, newVal);
+                    column.getField().set(obj, newVal);
                 }
             } catch (IllegalAccessException e) {
                 throw new NwayJdbcException(e);

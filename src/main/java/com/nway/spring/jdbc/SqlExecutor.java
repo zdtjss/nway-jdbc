@@ -38,16 +38,19 @@ import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.jdbc.core.SqlTypeValue;
 import org.springframework.jdbc.core.StatementCreatorUtils;
 import org.springframework.jdbc.datasource.DataSourceUtils;
+import org.springframework.util.ClassUtils;
 import org.springframework.util.CollectionUtils;
+import org.springframework.util.ConcurrentReferenceHashMap;
 import org.springframework.util.ObjectUtils;
 
 import javax.sql.DataSource;
 import java.io.Serializable;
+import java.lang.reflect.Array;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -56,11 +59,14 @@ import java.util.stream.Collectors;
  * <p>
  * &nbsp;&nbsp;查询不到数据时：
  * <ul>
- * <li>queryBean返回null；</li>
- * <li>queryBeanList返回值size() == 0；</li>
- * <li>queryBeanPage返回值getTotal() == 0；</li>
- * <li>queryMapPage返回值getTotal() == 0；</li>
+ * <li>queryBean 返回 null；</li>
+ * <li>queryList 返回 size() == 0 的 List；</li>
+ * <li>queryPage 返回 getTotal() == 0 的 Page。</li>
  * </ul>
+ * <p>
+ * 事务：本类不主动开启事务，insert/update/delete 及其多值字段的读写依赖调用方的事务边界
+ * （与 JdbcTemplate 一致，会加入调用方已有事务）。为保证主表与多值子表的一致性，
+ * 请在调用方通过 Spring 事务（如 @Transactional 或 TransactionTemplate）包裹。
  *
  * @author zdtjss@163.com
  * @since 2014-03-28
@@ -76,10 +82,20 @@ public class SqlExecutor implements InitializingBean {
     private static final ColumnMapRowMapper COLUMN_MAP_ROW_MAPPER = new ColumnMapRowMapper();
 
     /**
-     * Fast-path cache for Java class to JDBC SQL type mapping.
-     * Avoids repeated type resolution via StatementCreatorUtils.javaTypeToSqlParameterType.
+     * 单次 IN 查询的最大 id 数量，超过时拆分查询，兼容 Oracle 的 1000 项限制
      */
-    private static final Map<Class<?>, Integer> SQL_TYPE_CACHE = new ConcurrentHashMap<>(32);
+    private static final int IN_BATCH_SIZE = 1000;
+
+    /**
+     * 是否在 debug 日志中输出参数值，默认 false（仅输出参数个数），避免敏感数据泄露
+     */
+    private boolean logParams = false;
+
+    /**
+     * Fast-path cache for Java class to JDBC SQL type mapping.
+     * Uses soft references to avoid class loader leaks in hot-deploy environments.
+     */
+    private static final Map<Class<?>, Integer> SQL_TYPE_CACHE = new ConcurrentReferenceHashMap<>(32);
 
     public SqlExecutor() {
     }
@@ -90,15 +106,13 @@ public class SqlExecutor implements InitializingBean {
 
     /**
      * @param sqlBuilder sqlBuilder
-     * @return
+     * @return 受影响的行数
      */
     public int update(ISqlBuilder sqlBuilder) {
         String sql = sqlBuilder.getSql();
         Object[] params = sqlBuilder.getParam().toArray();
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(params));
-        }
+        logSql(sql);
+        logParams(params);
         int update = jdbcTemplate.update(sql, params);
         if (logger.isDebugEnabled()) {
             logger.debug("update = " + update);
@@ -109,8 +123,8 @@ public class SqlExecutor implements InitializingBean {
     /**
      * 注意：多值字段遵循null忽略、empty清空的策略
      *
-     * @param obj
-     * @return
+     * @param obj bean
+     * @return 受影响的行数
      */
     public int updateById(Object obj) {
         return updateById(obj, new String[0]);
@@ -119,39 +133,81 @@ public class SqlExecutor implements InitializingBean {
     /**
      * 注意：多值字段遵循null忽略、empty清空的策略
      *
-     * @param obj bean
-     * @return
+     * @param obj     bean
+     * @param columns 需要更新的字段
+     * @return 受影响的行数
      */
     @SafeVarargs
     public final <T, R> int updateById(Object obj, SFunction<T, R>... columns) {
-        Class<?> beanClass = obj.getClass();
+        if (obj == null) {
+            throw new IllegalArgumentException("更新对象不能为 null");
+        }
+        Class<?> beanClass = ClassUtils.getUserClass(obj);
         String[] columnArr = Arrays.stream(columns)
                 .map(column -> SqlBuilderUtils.getColumn(beanClass, column)).toArray(String[]::new);
         return updateById(obj, columnArr);
     }
 
     /**
-     *
      * 注意：多值字段遵循null忽略、empty清空的策略
      *
-     * @param obj bean
-     * @return
+     * @param obj     bean
+     * @param columns 需要更新的字段
+     * @return 受影响的行数
      */
     private int updateById(Object obj, String... columns) {
-        Class<?> beanClass = obj.getClass();
-        UpdateBeanBuilder sqlBuilder = new UpdateBeanBuilder(obj).columns(columns);
-        sqlBuilder.eq(SqlBuilderUtils.getIdName(beanClass), SqlBuilderUtils.getIdValue(beanClass, obj));
+        if (obj == null) {
+            throw new IllegalArgumentException("更新对象不能为 null");
+        }
+        Class<?> beanClass = ClassUtils.getUserClass(obj);
+        Object id = SqlBuilderUtils.getIdValue(beanClass, obj);
+        if (id == null) {
+            throw new SqlBuilderException("更新失败：实体 " + beanClass.getName() + " 的主键不能为空");
+        }
+        UpdateBeanBuilder sqlBuilder = new UpdateBeanBuilder(beanClass, obj).columns(columns);
+        sqlBuilder.eq(SqlBuilderUtils.getIdName(beanClass), id);
+        if (!sqlBuilder.hasUpdateColumns()) {
+            // 仅更新多值字段：主表没有需要 SET 的字段
+            checkMultiValueOnlyUpdate(beanClass, columns);
+            saveMultiValue(beanClass, Collections.singletonList(obj), columns, true);
+            return 0;
+        }
         int count = update(sqlBuilder);
-        saveMultiValue(beanClass, Collections.singletonList(obj), columns, true);
+        // 主表未更新成功时不写子表，避免产生孤儿数据
+        if (count > 0) {
+            saveMultiValue(beanClass, Collections.singletonList(obj), columns, true);
+        }
         return count;
+    }
+
+    private void checkMultiValueOnlyUpdate(Class<?> beanClass, String[] columns) {
+        if (!hasSelectedMultiValue(beanClass, columns)) {
+            throw new SqlBuilderException("更新失败，实体 " + beanClass.getName() + " 没有可更新的字段");
+        }
+    }
+
+    private boolean hasSelectedMultiValue(Class<?> beanClass, String[] columns) {
+        List<MultiValueColumnInfo> multiValueList = SqlBuilderUtils.getEntityInfo(beanClass).getMultiValue();
+        if (multiValueList.isEmpty()) {
+            return false;
+        }
+        if (columns == null || columns.length == 0) {
+            return true;
+        }
+        Set<String> selected = new HashSet<>(Arrays.asList(columns));
+        for (MultiValueColumnInfo columnInfo : multiValueList) {
+            if (selected.contains(columnInfo.getColumnName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
      * 注意：此方法将更新所有字段，多值字段遵循null忽略、empty清空的策略
      *
-     * @param objs
-     * @param <T>
-     * @return
+     * @param objs beans
+     * @return 实际成功的行数
      */
     public <T> int batchUpdateById(List<?> objs) {
         return batchUpdateById(objs, new String[0]);
@@ -160,45 +216,49 @@ public class SqlExecutor implements InitializingBean {
     /**
      * 注意：多值字段遵循null忽略、empty清空的策略
      *
-     * @param objs
-     * @param columns
-     * @param <T>
-     * @param <R>
-     * @return
+     * @param objs    beans
+     * @param columns 需要更新的字段
+     * @return 实际成功的行数
      */
     @SafeVarargs
     public final <T, R> int batchUpdateById(List<?> objs, SFunction<T, R>... columns) {
         if (objs == null || objs.isEmpty()) {
             return 0;
         }
-        Class<?> beanClass = objs.get(0).getClass();
+        Class<?> beanClass = ClassUtils.getUserClass(objs.get(0));
         String[] columnArr = Arrays.stream(columns)
                 .map(column -> SqlBuilderUtils.getColumn(beanClass, column)).toArray(String[]::new);
         return batchUpdateById(objs, columnArr);
     }
 
     /**
-     *
      * 注意：多值字段遵循null忽略、empty清空的策略
      *
-     * @param objs beans
-     * @return
+     * @param objs    beans
+     * @param columns 需要更新的字段
+     * @return 实际成功的行数
      */
     public int batchUpdateById(List<?> objs, String... columns) {
         if (objs == null || objs.isEmpty()) {
             return 0;
         }
-        Class<?> beanClass = objs.get(0).getClass();
-        ISqlBuilder sqlBuilder = new BatchUpdateByIdBuilder(beanClass).columns(columns).use(objs);
+        Class<?> beanClass = ClassUtils.getUserClass(objs.get(0));
+        BatchUpdateByIdBuilder sqlBuilder = new BatchUpdateByIdBuilder(beanClass).columns(columns).use(objs);
+        if (!sqlBuilder.hasUpdateColumns()) {
+            // 仅更新多值字段：主表没有需要 SET 的字段
+            checkMultiValueOnlyUpdate(beanClass, columns);
+            saveMultiValue(beanClass, objs, columns, true);
+            return 0;
+        }
         String sql = sqlBuilder.getSql();
         List params = sqlBuilder.getParam();
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(params.toArray()));
+        logSql(sql);
+        logParams(params.toArray());
+        // 先更新主表，再更新子表，避免主表失败后子表已被修改
+        int sum = sumEffect(jdbcTemplate.batchUpdate(sql, params, params.isEmpty() ? new int[0] : getSqlType((Object[]) params.get(0))));
+        if (sum > 0) {
+            saveMultiValue(beanClass, objs, columns, true);
         }
-        saveMultiValue(beanClass, objs, columns, true);
-        int[] effect = jdbcTemplate.batchUpdate(sql, params, params.isEmpty() ? new int[0] : getSqlType((Object[]) params.get(0)));
-        int sum = Arrays.stream(effect).filter(c -> c > 0).sum();
         if (logger.isDebugEnabled()) {
             logger.debug("rows: " + sum);
         }
@@ -209,21 +269,33 @@ public class SqlExecutor implements InitializingBean {
      * 注意：多值字段遵循null忽略、empty清空的策略。
      * 请谨慎使用本方法，因为where条件约束的数据可能是一个范围，此范围可能包含非预期数据。
      *
-     * @param sqlBuilder
-     * @return
+     * @param sqlBuilder sqlBuilder
+     * @return 实际成功的行数
      */
     public int batchUpdate(ISqlBuilder sqlBuilder) {
+        if (sqlBuilder instanceof BatchUpdateBuilder
+                && !((BatchUpdateBuilder) sqlBuilder).hasUpdateColumns()) {
+            BatchUpdateBuilder batchUpdateBuilder = (BatchUpdateBuilder) sqlBuilder;
+            List<String> columns = batchUpdateBuilder.getColumns();
+            checkMultiValueOnlyUpdate(batchUpdateBuilder.getBeanClass(),
+                    columns.isEmpty() ? null : columns.toArray(new String[0]));
+            saveMultiValue(batchUpdateBuilder.getBeanClass(), batchUpdateBuilder.getData(),
+                    columns.isEmpty() ? null : columns.toArray(new String[0]), true);
+            return 0;
+        }
         String sql = sqlBuilder.getSql();
         List params = sqlBuilder.getParam();
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(params.toArray()));
-        }
+        logSql(sql);
+        logParams(params.toArray());
+        int sum = sumEffect(jdbcTemplate.batchUpdate(sql, params, params.isEmpty() ? new int[0] : getSqlType((Object[]) params.get(0))));
         if (sqlBuilder instanceof BatchUpdateBuilder) {
-            saveMultiValue(sqlBuilder.getBeanClass(), ((BatchUpdateBuilder) sqlBuilder).getData(), null, true);
+            BatchUpdateBuilder batchUpdateBuilder = (BatchUpdateBuilder) sqlBuilder;
+            if (sum > 0) {
+                List<String> columns = batchUpdateBuilder.getColumns();
+                saveMultiValue(batchUpdateBuilder.getBeanClass(), batchUpdateBuilder.getData(),
+                        columns.isEmpty() ? null : columns.toArray(new String[0]), true);
+            }
         }
-        int[] effect = jdbcTemplate.batchUpdate(sql, params, params.isEmpty() ? new int[0] : getSqlType((Object[]) params.get(0)));
-        int sum = Arrays.stream(effect).filter(c -> c > 0).sum();
         if (logger.isDebugEnabled()) {
             logger.debug("rows: " + sum);
         }
@@ -231,11 +303,14 @@ public class SqlExecutor implements InitializingBean {
     }
 
     /**
-     * @param id
-     * @param beanClass
-     * @return
+     * @param id        主键
+     * @param beanClass 实体类型
+     * @return 受影响的行数
      */
     public int deleteById(Serializable id, Class<?> beanClass) {
+        if (id == null) {
+            throw new SqlBuilderException("删除失败：主键不能为空");
+        }
         DeleteBuilder sqlBuilder = new DeleteBuilder(beanClass);
         sqlBuilder.eq(SqlBuilderUtils.getIdName(beanClass), id);
         return update(sqlBuilder);
@@ -243,72 +318,68 @@ public class SqlExecutor implements InitializingBean {
 
     /**
      * @param sqlBuilder sqlBuilder
-     * @return
+     * @return 受影响的行数
      */
     public int delete(ISqlBuilder sqlBuilder) {
         return update(sqlBuilder);
     }
 
+    /**
+     * @param ids       主键集合，为 null 或空集合时返回 0
+     * @param beanClass 实体类型
+     * @return 受影响的行数
+     */
     public int batchDeleteById(Collection<? extends Serializable> ids, Class<?> beanClass) {
+        if (ids == null || ids.isEmpty()) {
+            return 0;
+        }
         DeleteBuilder sqlBuilder = new DeleteBuilder(beanClass);
         sqlBuilder.in(SqlBuilderUtils.getIdName(beanClass), ids);
         return update(sqlBuilder);
     }
 
     public int insert(Object obj) {
-        Class<?> beanClass = obj.getClass();
+        if (obj == null) {
+            throw new IllegalArgumentException("插入对象不能为 null");
+        }
+        Class<?> beanClass = ClassUtils.getUserClass(obj);
         int count = update(SQL.insert(beanClass).use(obj));
-        saveMultiValue(beanClass, Collections.singletonList(obj), null, false);
+        if (count > 0) {
+            saveMultiValue(beanClass, Collections.singletonList(obj), null, false);
+        }
         return count;
     }
 
-    /*public <T> T insertAndGetKey(Object obj) {
-        KeyHolder keyHolder = new GeneratedKeyHolder();
-        InsertBuilder sqlBuilder = SQL.insert(obj.getClass()).use(obj);
-        String sql = sqlBuilder.getSql();
-        Object[] params = sqlBuilder.getParam().toArray(new Object[0]);
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(params));
-        }
-        PreparedStatementCreator psc = conn -> {
-            PreparedStatement pstmt = conn.prepareStatement(sql);
-            if (params.length > 0) {
-                for (int i = 0; i < params.length; i++) {
-                    StatementCreatorUtils.setParameterValue(pstmt, i, StatementCreatorUtils.javaTypeToSqlParameterType(params[i].getClass()), params[i]);
-                }
-            }
-            return pstmt;
-        };
-        Object key = sqlBuilder.getKeyValue();
-        int count = jdbcTemplate.update(psc, keyHolder);
-        return count == 0 ? (T) (key != null ? key : keyHolder.getKey()) : null;
-    }*/
-
+    /**
+     * @param objs 待插入的数据，为 null 或空集合时返回 0
+     * @return 实际成功的行数（SUCCESS_NO_INFO 按 1 行统计，EXECUTE_FAILED 不计入）
+     */
     public int batchInsert(List<?> objs) {
         if (objs == null || objs.isEmpty()) {
             return 0;
         }
-        BatchInsertBuilder sqlBuilder = new BatchInsertBuilder(objs.get(0).getClass()).use(objs);
+        Class<?> beanClass = ClassUtils.getUserClass(objs.get(0));
+        BatchInsertBuilder sqlBuilder = new BatchInsertBuilder(beanClass).use(objs);
         String sql = sqlBuilder.getSql();
         List params = sqlBuilder.getParam();
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(params));
+        logSql(sql);
+        logParams(params.toArray());
+        int count = sumEffect(jdbcTemplate.batchUpdate(sql, params));
+        if (count > 0) {
+            saveMultiValue(sqlBuilder.getBeanClass(), objs, null, false);
         }
-        int[] count = jdbcTemplate.batchUpdate(sql, params);
-        saveMultiValue(sqlBuilder.getBeanClass(), objs, null, false);
-        return count.length;
+        return count;
     }
 
     public <T> T queryById(Serializable id, Class<T> type) {
+        if (id == null) {
+            throw new SqlBuilderException("查询失败：主键不能为空");
+        }
         ISqlBuilder queryBuilder = SQL.query(type).eq(SqlBuilderUtils.getIdName(type), id);
         String sql = queryBuilder.getSql();
         Object[] params = queryBuilder.getParam().toArray(new Object[0]);
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(params));
-        }
+        logSql(sql);
+        logParams(params);
         return jdbcTemplate.query(sql, params, getSqlType(params), new BeanHandler<>(type, beanProcessor));
     }
 
@@ -330,17 +401,15 @@ public class SqlExecutor implements InitializingBean {
     }
 
     /**
-     * @param sql
-     * @param type
-     * @param args
-     * @return
+     * @param sql   原生 SQL
+     * @param type  实体类型
+     * @param args  SQL 参数
+     * @return 实体
      * @throws DataAccessException 数据访问异常
      */
     public <T> T queryBean(String sql, Class<T> type, Object... args) throws DataAccessException {
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(args));
-        }
+        logSql(sql);
+        logParams(args);
         return jdbcTemplate.query(sql, args, getSqlType(args), new BeanHandler<>(type, beanProcessor));
     }
 
@@ -349,20 +418,18 @@ public class SqlExecutor implements InitializingBean {
      * <p>
      * 注意：但当满足查询条件的数据不止条时，返回的数据可能不是所预期的。适合用于查询最新的一条记录。
      *
-     * @return
+     * @return 实体
      * @throws DataAccessException 数据访问异常
      */
     public <T> T queryFirst(ISqlBuilder sqlBuilder) throws DataAccessException {
         String sql = sqlBuilder.getSql();
         // 拷贝参数，避免分页参数污染 builder 内部的 param 列表
         List<Object> params = new ArrayList<>(Optional.ofNullable(sqlBuilder.getParam()).orElseGet(ArrayList::new));
-        PageDialect pageDialect = paginationSupport.buildPaginationSql(sql, 1, 1);
+        PageDialect pageDialect = getPaginationSupport().buildPaginationSql(sql, 1, 1);
         params.add(pageDialect.getFirstParam());
         params.add(pageDialect.getSecondParam());
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + pageDialect.getSql());
-            logger.debug("params = " + objToStr(params));
-        }
+        logSql(pageDialect.getSql());
+        logParams(params);
         Object[] realParams = params.toArray();
         T bean = jdbcTemplate.query(pageDialect.getSql(), realParams, getSqlType(realParams), new BeanHandler<>(sqlBuilder.getBeanClass(), beanProcessor));
         fillMultiValue(sqlBuilder, Collections.singletonList(bean));
@@ -372,7 +439,7 @@ public class SqlExecutor implements InitializingBean {
     /**
      * 与{@link #queryFirst(ISqlBuilder)}的区别是，当查询到多条数据此方法将抛出异常
      *
-     * @return
+     * @return 实体
      * @throws DataAccessException                    数据访问异常
      * @throws IncorrectResultSizeDataAccessException 查询到多条数据时
      */
@@ -381,13 +448,11 @@ public class SqlExecutor implements InitializingBean {
         // 拷贝参数，避免分页参数污染 builder 内部的 param 列表
         List<Object> params = new ArrayList<>(Optional.ofNullable(sqlBuilder.getParam()).orElseGet(ArrayList::new));
         // 最多查询2条  是为了提高性能的同时  当有多条符合条件时 程序可以抛出异常
-        PageDialect pageDialect = paginationSupport.buildPaginationSql(sql, 1, 2);
+        PageDialect pageDialect = getPaginationSupport().buildPaginationSql(sql, 1, 2);
         params.add(pageDialect.getFirstParam());
         params.add(pageDialect.getSecondParam());
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + pageDialect.getSql());
-            logger.debug("params = " + objToStr(params));
-        }
+        logSql(pageDialect.getSql());
+        logParams(params);
         Object[] realParams = params.toArray();
         T bean = jdbcTemplate.query(pageDialect.getSql(), realParams, getSqlType(realParams), new BeanHandler<>(sqlBuilder.getBeanClass(), beanProcessor));
         fillMultiValue(sqlBuilder, Collections.singletonList(bean));
@@ -395,9 +460,9 @@ public class SqlExecutor implements InitializingBean {
     }
 
     /**
-     * @param <T>
-     * @param queryBuilder
-     * @return
+     * @param <T>          实体类型
+     * @param queryBuilder 查询构建器
+     * @return 实体列表
      * @throws DataAccessException 数据访问异常
      */
     public <T> List<T> queryList(ISqlBuilder queryBuilder) throws DataAccessException {
@@ -411,18 +476,26 @@ public class SqlExecutor implements InitializingBean {
      * <p>
      * 注意：当 key 重复时保留先出现的记录
      *
-     * @param queryBuilder
+     * @param queryBuilder queryBuilder
      * @param key          返回值的key
-     * @param <T>
-     * @param <R>
-     * @return
+     * @param <T>          实体类型
+     * @param <R>          key 类型
+     * @return Map
      */
     public <T, R> Map<R, T> queryListMap(ISqlBuilder queryBuilder, Function<T, R> key) {
         List<T> dataList = queryList(queryBuilder);
         return dataList.stream().collect(Collectors.toMap(key, Function.identity(), (first, second) -> first));
     }
 
+    /**
+     * @param ids  主键集合，为 null 或空集合时返回空列表
+     * @param type 实体类型
+     * @return 实体列表
+     */
     public <T> List<T> queryList(Collection<? extends Serializable> ids, Class<T> type) {
+        if (ids == null || ids.isEmpty()) {
+            return new ArrayList<>(0);
+        }
         ISqlBuilder queryBuilder = SQL.query(type).in(SqlBuilderUtils.getIdName(type), ids);
         return queryList(queryBuilder);
     }
@@ -432,12 +505,12 @@ public class SqlExecutor implements InitializingBean {
      * <p>
      * 注意：当 key 重复时保留先出现的记录
      *
-     * @param ids
-     * @param type
-     * @param key  返回值的key
-     * @param <T>
-     * @param <R>
-     * @return
+     * @param ids   主键集合
+     * @param type  实体类型
+     * @param key   返回值的key
+     * @param <T>   实体类型
+     * @param <R>   key 类型
+     * @return Map
      */
     public <T, R> Map<R, T> queryListMap(Collection<? extends Serializable> ids, Class<T> type, Function<T, R> key) {
         List<T> dataList = queryList(ids, type);
@@ -445,18 +518,16 @@ public class SqlExecutor implements InitializingBean {
     }
 
     /**
-     * @param <T>
-     * @param sql
-     * @param type
-     * @param args
-     * @return
+     * @param <T>  实体类型
+     * @param sql  原生 SQL
+     * @param type 实体类型
+     * @param args SQL 参数
+     * @return 实体列表
      * @throws DataAccessException 数据访问异常
      */
     public <T> List<T> queryList(String sql, Class<T> type, Object... args) throws DataAccessException {
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(args));
-        }
+        logSql(sql);
+        logParams(args);
         List<T> retVal = jdbcTemplate.query(sql, args, getSqlType(args), new BeanListHandler<>(type, beanProcessor));
         if (logger.isDebugEnabled()) {
             logger.debug("total = " + (retVal == null ? 0 : retVal.size()));
@@ -465,11 +536,11 @@ public class SqlExecutor implements InitializingBean {
     }
 
     /**
-     * @param <T>
-     * @param queryBuilder
-     * @param page
-     * @param pageSize
-     * @return
+     * @param <T>          实体类型
+     * @param queryBuilder 查询构建器
+     * @param page         当前页（&lt;=0 时查询全部）
+     * @param pageSize     每页条数（&lt;=0 时查询全部）
+     * @return 分页数据
      * @throws DataAccessException 数据访问异常
      */
     public <T> Page<T> queryPage(ISqlBuilder queryBuilder, int page, int pageSize)
@@ -480,25 +551,30 @@ public class SqlExecutor implements InitializingBean {
     }
 
     /**
-     * @param <T>
-     * @param sql
-     * @param params
-     * @param page
-     * @param pageSize
-     * @param beanClass
-     * @return
+     * @param <T>       实体类型
+     * @param sql       原生 SQL
+     * @param params    SQL 参数
+     * @param page      当前页（&lt;=0 时查询全部）
+     * @param pageSize  每页条数（&lt;=0 时查询全部）
+     * @param beanClass 实体类型
+     * @return 分页数据
      * @throws DataAccessException 数据访问异常
      */
     public <T> Page<T> queryPage(String sql, Object[] params, int page, int pageSize, Class<T> beanClass)
             throws DataAccessException {
 
+        if (page <= 0 || pageSize <= 0) {
+            List<T> all = queryList(sql, beanClass, params == null ? new Object[0] : params);
+            return new Page<>(all, all.size(), 1, Math.max(all.size(), 1));
+        }
+
         List<T> item = new ArrayList<>();
 
         String countSql = buildPaginationCountSql(sql);
-        int totalCount = queryCount(countSql, params);
+        long totalCount = queryCount(countSql, params);
 
         if (totalCount != 0) {
-            PageDialect pageDialect = paginationSupport.buildPaginationSql(sql, page, pageSize);
+            PageDialect pageDialect = getPaginationSupport().buildPaginationSql(sql, page, pageSize);
             int paramsLength = params == null ? 0 : params.length;
             Object[] realParam = new Object[paramsLength + 2];
             System.arraycopy(params == null ? new Object[0] : params, 0, realParam, 0, paramsLength);
@@ -513,31 +589,36 @@ public class SqlExecutor implements InitializingBean {
     /**
      * @param sql      查询数据的SQL
      * @param params   SQL参数
-     * @param page     当前页，<b>负数时将查询所有记录</b>
-     * @param pageSize 每页显示的条数，<b>负数时将查询所有记录</b>
-     * @return
-     * @throws DataAccessException
+     * @param page     当前页（&lt;=0 时查询全部）
+     * @param pageSize 每页条数（&lt;=0 时查询全部）
+     * @return 分页数据
+     * @throws DataAccessException 数据访问异常
      */
     public Page<Map<String, Object>> queryPage(String sql, Object[] params, int page, int pageSize)
             throws DataAccessException {
+
+        if (page <= 0 || pageSize <= 0) {
+            Object[] queryParams = params == null ? new Object[0] : params;
+            List<Map<String, Object>> all = jdbcTemplate.query(sql, queryParams,
+                    getSqlType(queryParams), COLUMN_MAP_ROW_MAPPER);
+            return new Page<>(all, all.size(), 1, Math.max(all.size(), 1));
+        }
 
         List<Map<String, Object>> item = new ArrayList<>();
 
         String countSql = buildPaginationCountSql(sql);
 
-        int totalCount = queryCount(countSql, params);
+        long totalCount = queryCount(countSql, params);
 
         if (totalCount != 0) {
-            PageDialect pageDialect = paginationSupport.buildPaginationSql(sql, page, pageSize);
+            PageDialect pageDialect = getPaginationSupport().buildPaginationSql(sql, page, pageSize);
             int paramsLength = params == null ? 0 : params.length;
             Object[] realParam = new Object[paramsLength + 2];
             System.arraycopy(params == null ? new Object[0] : params, 0, realParam, 0, paramsLength);
             realParam[realParam.length - 2] = pageDialect.getFirstParam();
             realParam[realParam.length - 1] = pageDialect.getSecondParam();
-            if (logger.isDebugEnabled()) {
-                logger.debug("sql = " + pageDialect.getSql());
-                logger.debug("params = " + objToStr(realParam));
-            }
+            logSql(pageDialect.getSql());
+            logParams(realParam);
             item = jdbcTemplate.query(pageDialect.getSql(), realParam, getSqlType(realParam), COLUMN_MAP_ROW_MAPPER);
         }
         return new Page<>(item, totalCount, page, pageSize);
@@ -545,140 +626,163 @@ public class SqlExecutor implements InitializingBean {
 
     /**
      * @param queryBuilder lambda
-     * @return queryBuilder描述的beanClass类型的对象
-     * @throws DataAccessException 详见 {@link JdbcTemplate#queryForObject(String, Class, Object...)}
+     * @return 符合条件的数据量
+     * @throws DataAccessException 数据访问异常
      */
-    public int count(ISqlBuilder queryBuilder) throws DataAccessException {
+    public long count(ISqlBuilder queryBuilder) throws DataAccessException {
         String sql = buildPaginationCountSql(queryBuilder.getSql());
         Object[] params = queryBuilder.getParam().toArray();
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(params));
-        }
-        return jdbcTemplate.queryForObject(sql, params, getSqlType(params), Integer.class);
+        logSql(sql);
+        logParams(params);
+        Long count = jdbcTemplate.query(sql, params, getSqlType(params), new LongResultSetExtractor(sql));
+        return count == null ? 0L : count;
     }
 
     /**
      * 基于分页原理，只查询符合条件的第1条数据，给数据库作为性能优化的提示
      *
-     * @param queryBuilder
-     * @return
+     * @param queryBuilder queryBuilder
+     * @return 是否存在
      */
     public boolean exist(ISqlBuilder queryBuilder) {
-        if (queryBuilder instanceof QueryBuilder) {
-            QueryBuilder queryBuilder1 = (QueryBuilder) queryBuilder;
-            // 当没有指定具体字段时，只查询id字段
-            if (CollectionUtils.isEmpty(queryBuilder1.getColumns())) {
-                queryBuilder1.withColumn(SqlBuilderUtils.getIdName(queryBuilder1.getBeanClass()));
-            }
-        }
-        PageDialect pageDialect = paginationSupport.buildPaginationSql(queryBuilder.getSql(), 1, 1);
+        // 不修改调用方传入的 builder，避免其后续复用查询时字段缺失
+        PageDialect pageDialect = getPaginationSupport().buildPaginationSql(queryBuilder.getSql(), 1, 1);
         Object[] params = Optional.ofNullable(queryBuilder.getParam()).orElse(new ArrayList<>(0)).toArray();
         Object[] realParam = new Object[params.length + 2];
         System.arraycopy(params, 0, realParam, 0, params.length);
         realParam[realParam.length - 2] = pageDialect.getFirstParam();
         realParam[realParam.length - 1] = pageDialect.getSecondParam();
         String sql = pageDialect.getSql();
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + sql);
-            logger.debug("params = " + objToStr(realParam));
-        }
+        logSql(sql);
+        logParams(realParam);
         return Boolean.TRUE.equals(jdbcTemplate.query(sql, realParam, getSqlType(realParam), ResultSet::next));
     }
 
     /**
+     * 采用“子查询包裹”的保守策略生成 count SQL，避免大小写、函数型 ORDER BY、
+     * GROUP BY、DISTINCT、字符串字面量等场景下的字符串解析错误。
+     *
      * @param sql 原SQL
-     * @return 分页 sql
+     * @return count SQL
      */
     private String buildPaginationCountSql(String sql) {
-
-        StringBuilder countSql = new StringBuilder(sql);
-
-        int indexOfOrderBy = indexOfOrderBy(sql);
-        if (indexOfOrderBy != -1) {
-            // 8 是order by的长度
-            countSql.delete(indexOfOrderBy - 8, countSql.length());
-        }
-
-        int firstFromIndex = countSql.indexOf(" from ");
-        int lastFromIndex = countSql.lastIndexOf(" from ");
-
-        // 两个下标值不相等  说明有多个from
-        if (firstFromIndex != lastFromIndex) {
-            countSql.insert(0, "select count(*) from (").append(") nway_count");
-        } //
-        else if (indexOfDistinct(sql, firstFromIndex) == -1) {
-            countSql.delete(0, firstFromIndex).insert(0, "select count(*) ");
-        } else {
-            countSql.insert(0, "select count(*) from (").append(") nway_count");
-        }
-        return countSql.toString();
+        String countTarget = stripTrailingOrderBy(sql);
+        return "select count(*) from (" + countTarget + ") nway_count";
     }
 
     /**
-     *
-     * @param sql
-     * @return
+     * 去除最外层的 order by 子句（忽略引号、注释、括号内的内容），
+     * 其他情况直接交给子查询包裹，保证 count 语义正确。
      */
-    private int indexOfOrderBy(String sql) {
-
-        int idx = -1;
-        char[] orderChar = new char[]{'r', 'e', 'd', 'r', 'o'};
-
-        char[] sqlChars = sql.toCharArray();
-        outer:
-        for (int i = sqlChars.length - 1; i > -1; i--) {
-            // 如果发现 ) 则认为order by不可删除，则不查询order by位置
-            if (sqlChars[i] == ')') {
-                break;
+    private String stripTrailingOrderBy(String sql) {
+        if (sql == null || sql.trim().isEmpty()) {
+            throw new SqlBuilderException("分页查询的 SQL 不能为空");
+        }
+        char[] chars = sql.toCharArray();
+        int depth = 0;
+        int orderByIndex = -1;
+        boolean inSingleQuote = false;
+        boolean inDoubleQuote = false;
+        boolean inBacktick = false;
+        boolean inLineComment = false;
+        boolean inBlockComment = false;
+        for (int i = 0; i < chars.length; i++) {
+            char c = chars[i];
+            char next = i + 1 < chars.length ? chars[i + 1] : '\0';
+            if (inLineComment) {
+                if (c == '\n' || c == '\r') {
+                    inLineComment = false;
+                }
+                continue;
             }
-            // etad_noitcudorp yb redro rotinom_t morf  ==> from t_monitor order by production_date
-            if (i + 2 < sqlChars.length && sqlChars[i] == 'y' && sqlChars[i - 1] == 'b' && sqlChars[i + 1] == ' ' && sqlChars[i - 2] == ' ') {
-                // 如果匹配到 by  则继续匹配 order
-                for (int n = 0; n < orderChar.length; n++) {
-                    if (sqlChars[i - n - 3] != orderChar[n]) {
-                        break;
+            if (inBlockComment) {
+                if (c == '*' && next == '/') {
+                    inBlockComment = false;
+                    i++;
+                }
+                continue;
+            }
+            if (inSingleQuote) {
+                if (c == '\'') {
+                    if (next == '\'') {
+                        i++;
+                    } else {
+                        inSingleQuote = false;
                     }
-                    if (n == orderChar.length - 1 && (sqlChars[i - n - 4] == ' ' || sqlChars[i - n - 4] == '\n')) {
-                        idx = i;
-                        break outer;
+                }
+                continue;
+            }
+            if (inDoubleQuote) {
+                if (c == '"') {
+                    if (next == '"') {
+                        i++;
+                    } else {
+                        inDoubleQuote = false;
                     }
+                }
+                continue;
+            }
+            if (inBacktick) {
+                if (c == '`') {
+                    inBacktick = false;
+                }
+                continue;
+            }
+            if (c == '\'') {
+                inSingleQuote = true;
+            } else if (c == '"') {
+                inDoubleQuote = true;
+            } else if (c == '`') {
+                inBacktick = true;
+            } else if (c == '-' && next == '-') {
+                inLineComment = true;
+                i++;
+            } else if (c == '/' && next == '*') {
+                inBlockComment = true;
+                i++;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth = Math.max(0, depth - 1);
+            } else if (depth == 0 && matchesKeyword(chars, i, "order")) {
+                int byIndex = skipWhitespace(chars, i + "order".length());
+                if (matchesKeyword(chars, byIndex, "by")) {
+                    orderByIndex = i;
                 }
             }
         }
-        return idx;
+        String result = orderByIndex >= 0 ? sql.substring(0, orderByIndex) : sql;
+        result = result.trim();
+        while (result.endsWith(";")) {
+            result = result.substring(0, result.length() - 1).trim();
+        }
+        return result;
     }
 
-    /**
-     * SELECT DISTINCT column_name,column_name FROM table_name;
-     * <p>
-     * 匹配到 “ distinct ” 即可
-     *
-     * @param sql
-     * @return “ distinct ” 的起始位置，不存在时返回 -1
-     */
-    private int indexOfDistinct(String sql, int end) {
-        char[] disChar = new char[]{'i', 's', 't', 'i', 'n', 'c', 't', ' '};
-
-        char[] sqlChars = sql.toCharArray();
-        // select 之后
-        for (int i = 6; i < end; i++) {
-            // select distinct id from abc
-            if (i + 10 < end && sqlChars[i] == ' ' && sqlChars[i + 1] == 'd') {
-                // 匹配 “ distinct ”，完全匹配时返回其位置
-                boolean matched = true;
-                for (int n = 0; n < disChar.length; n++) {
-                    if (sqlChars[i + n + 2] != disChar[n]) {
-                        matched = false;
-                        break;
-                    }
-                }
-                if (matched) {
-                    return i;
-                }
+    private boolean matchesKeyword(char[] chars, int index, String keyword) {
+        if (index < 0 || index + keyword.length() > chars.length) {
+            return false;
+        }
+        for (int i = 0; i < keyword.length(); i++) {
+            if (Character.toLowerCase(chars[index + i]) != keyword.charAt(i)) {
+                return false;
             }
         }
-        return -1;
+        int before = index - 1;
+        int after = index + keyword.length();
+        return (before < 0 || !isIdentifierChar(chars[before]))
+                && (after >= chars.length || !isIdentifierChar(chars[after]));
+    }
+
+    private boolean isIdentifierChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
+    }
+
+    private int skipWhitespace(char[] chars, int index) {
+        while (index < chars.length && Character.isWhitespace(chars[index])) {
+            index++;
+        }
+        return index;
     }
 
     private void initPaginationSupport() {
@@ -699,17 +803,19 @@ public class SqlExecutor implements InitializingBean {
         } else if (databaseProductName.contains("MYSQL")
                 || databaseProductName.contains("MARIADB")) {
             this.paginationSupport = new MysqlPaginationSupport();
+        } else if (databaseProductName.contains("H2")) {
+            // H2 支持 MySQL 的 LIMIT 语法，便于无外部依赖的测试
+            this.paginationSupport = new MysqlPaginationSupport();
         } else {
             throw new UnsupportedOperationException("暂不支持本数据库的分页操作，请实现com.nway.spring.jdbc.pagination.PaginationSupport接口，通过本类setPaginationSupport方法引入。");
         }
     }
 
-    private Integer queryCount(String countSql, Object[] params) {
-        if (logger.isDebugEnabled()) {
-            logger.debug("sql = " + countSql);
-            logger.debug("params = " + objToStr(params));
-        }
-        return jdbcTemplate.query(countSql, params, getSqlType(params), new IntegerResultSetExtractor(countSql));
+    private long queryCount(String countSql, Object[] params) {
+        logSql(countSql);
+        logParams(params);
+        Long count = jdbcTemplate.query(countSql, params, getSqlType(params), new LongResultSetExtractor(countSql));
+        return count == null ? 0L : count;
     }
 
     @Override
@@ -718,12 +824,10 @@ public class SqlExecutor implements InitializingBean {
             jdbcTemplate = new JdbcTemplate(dataSource);
             jdbcTemplate.afterPropertiesSet();
         }
-        if (getPaginationSupport() == null) {
-            initPaginationSupport();
-        }
         if (beanProcessor == null) {
             beanProcessor = new DefaultBeanProcessor();
         }
+        // 分页方言延迟到首次使用分页时探测，避免启动时强制连接数据库
     }
 
     public void setDataSource(DataSource dataSource) {
@@ -738,7 +842,17 @@ public class SqlExecutor implements InitializingBean {
         this.jdbcTemplate = jdbcTemplate;
     }
 
+    /**
+     * 首次调用时才探测数据库分页方言；不支持的数据库只影响分页相关方法
+     */
     public PaginationSupport getPaginationSupport() {
+        if (paginationSupport == null) {
+            synchronized (this) {
+                if (paginationSupport == null) {
+                    initPaginationSupport();
+                }
+            }
+        }
         return paginationSupport;
     }
 
@@ -754,49 +868,29 @@ public class SqlExecutor implements InitializingBean {
         return beanProcessor;
     }
 
-    private static class IntegerResultSetExtractor implements ResultSetExtractor<Integer> {
+    /**
+     * 是否在 debug 日志中输出参数值，默认 false，仅输出参数个数。
+     * 开启后需自行确保不会输出密码等敏感信息。
+     */
+    public void setLogParams(boolean logParams) {
+        this.logParams = logParams;
+    }
+
+    private static class LongResultSetExtractor implements ResultSetExtractor<Long> {
         private final String sql;
 
-        IntegerResultSetExtractor(String sql) {
+        LongResultSetExtractor(String sql) {
             this.sql = sql;
         }
 
         @Override
-        public Integer extractData(ResultSet rs) {
+        public Long extractData(ResultSet rs) {
             try {
-                return rs.next() ? rs.getInt(1) : 0;
+                return rs.next() ? rs.getLong(1) : 0L;
             } catch (SQLException e) {
                 throw new InvalidResultSetAccessException("获取总数据量失败", sql, e);
             }
         }
-    }
-
-    /**
-     * from 大小写混合时，如果大写form在小写后会导致问题，但是非常规，不考虑
-     *
-     * @param sql
-     * @return
-     */
-    private int firstFromIndex(StringBuilder sql) {
-        int fromIndex = sql.indexOf(" from ");
-        if (fromIndex == -1) {
-            fromIndex = sql.indexOf(" FROM ");
-        }
-        return fromIndex;
-    }
-
-    /**
-     * from 大小写混合时，如果大写form在小写后会导致问题，但是非常规，不考虑
-     *
-     * @param sql
-     * @return
-     */
-    private int lastFromIndex(StringBuilder sql) {
-        int fromIndex = sql.lastIndexOf(" from ");
-        if (fromIndex == -1) {
-            fromIndex = sql.lastIndexOf(" FROM ");
-        }
-        return fromIndex;
     }
 
     private <T> void fillMultiValue(ISqlBuilder queryBuilder, List<T> beanList) {
@@ -812,51 +906,86 @@ public class SqlExecutor implements InitializingBean {
         }
         Class<T> type = queryBuilder.getBeanClass();
         List<MultiValueColumnInfo> multiValueList = SqlBuilderUtils.getEntityInfo(type).getMultiValue();
-        if (!multiValueList.isEmpty()) {
-            for (MultiValueColumnInfo columnInfo : multiValueList) {
-                String columnName = columnInfo.getColumnName();
-                if (!multiValColumn.contains(columnName)) {
+        if (multiValueList.isEmpty()) {
+            return;
+        }
+        for (MultiValueColumnInfo columnInfo : multiValueList) {
+            String columnName = columnInfo.getColumnName();
+            if (!multiValColumn.contains(columnName)) {
+                continue;
+            }
+
+            // key 统一转字符串，避免主表 Integer 与子表 BIGINT 的 Long 类型不等导致取不到数据
+            Map<String, T> rows = new LinkedHashMap<>(beanList.size());
+            Map<String, Object> idValues = new LinkedHashMap<>(beanList.size());
+            for (T bean : beanList) {
+                if (bean == null) {
                     continue;
                 }
-
-                Map<Object, T> rows = new HashMap<>(beanList.size());
-                for (T bean : beanList) {
-                    rows.put(SqlBuilderUtils.getIdValue(type, bean), bean);
+                Object id = SqlBuilderUtils.getIdValue(type, bean);
+                if (id == null) {
+                    continue;
                 }
+                String key = String.valueOf(id);
+                rows.put(key, bean);
+                idValues.put(key, id);
+            }
+            if (rows.isEmpty()) {
+                continue;
+            }
 
+            Map<String, List<Object>> group = new LinkedHashMap<>();
+            List<Map.Entry<String, Object>> idEntries = new ArrayList<>(idValues.entrySet());
+            for (int start = 0; start < idEntries.size(); start += IN_BATCH_SIZE) {
+                List<Map.Entry<String, Object>> chunk = idEntries.subList(start, Math.min(start + IN_BATCH_SIZE, idEntries.size()));
+                Object[] idValueArr = new Object[chunk.size()];
                 StringBuilder subSql = new StringBuilder(64)
                         .append("select ").append(columnInfo.getFk()).append(",").append(columnName)
                         .append(" from ")
                         .append(columnInfo.getTable())
                         .append(" where ").append(columnInfo.getFk()).append(" in (");
-                Object[] idValueArr = rows.keySet().toArray(new Object[0]);
-                for (int i = 0; i < idValueArr.length; i++) {
-                    subSql.append('?');
-                    if (i < idValueArr.length - 1) {
-                        subSql.append(',');
-                    }
+                for (int i = 0; i < chunk.size(); i++) {
+                    idValueArr[i] = chunk.get(i).getValue();
+                    subSql.append(i == 0 ? "?" : ",?");
                 }
                 subSql.append(") order by ").append(columnInfo.getIdx());
-                if (logger.isDebugEnabled()) {
-                    logger.debug("sql = " + subSql);
-                    logger.debug("params = " + objToStr(idValueArr));
-                }
+                logSql(subSql.toString());
+                logParams(idValueArr);
                 List<Map<String, Object>> subVal = jdbcTemplate.queryForList(subSql.toString(), idValueArr);
-                Map<Object, List<Object>> group = new HashMap<>(idValueArr.length);
                 for (Map<String, Object> map : subVal) {
-                    Object foreignKey = map.get(columnInfo.getFk());
-                    List<Object> row = group.computeIfAbsent(foreignKey, k -> new ArrayList<>());
-                    row.add(map.get(columnName));
+                    Object foreignKey = getIgnoreCase(map, columnInfo.getFk());
+                    if (foreignKey == null) {
+                        continue;
+                    }
+                    Object value = getIgnoreCase(map, columnName);
+                    group.computeIfAbsent(String.valueOf(foreignKey), k -> new ArrayList<>()).add(value);
+                }
+            }
+            for (Map.Entry<String, List<Object>> entry : group.entrySet()) {
+                T bean = rows.get(entry.getKey());
+                if (bean == null) {
+                    // 类型/精度不一致时不反射赋值 null，跳过并记录告警
+                    if (logger.isWarnEnabled()) {
+                        logger.warn("多值字段 " + columnName + " 回填时未找到主键为 " + entry.getKey() + " 的实体，已跳过");
+                    }
+                    continue;
                 }
                 try {
-                    for (Map.Entry<Object, List<Object>> entry : group.entrySet()) {
-                        columnInfo.getReadMethod().set(rows.get(entry.getKey()), entry.getValue());
-                    }
-                } catch (IllegalAccessException e) {
-                    throw new IllegalArgumentException(e);
+                    columnInfo.getField().set(bean, entry.getValue());
+                } catch (IllegalAccessException | IllegalArgumentException e) {
+                    throw new SqlBuilderException("多值字段 " + columnName + " 回填失败", e);
                 }
             }
         }
+    }
+
+    private Object getIgnoreCase(Map<String, Object> map, String key) {
+        for (Map.Entry<String, Object> entry : map.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(key)) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     /**
@@ -864,59 +993,72 @@ public class SqlExecutor implements InitializingBean {
      * <p>
      * null 代表不修改，empty 代表清空
      *
-     * @param type
-     * @param beanList
-     * @param <T>
+     * @param type               实体类型
+     * @param beanList           实体列表
+     * @param expectColumns      需要保存的多值字段，null 或空数组表示全部
+     * @param deleteBeforeInsert 是否先删除已有子表数据
+     * @param <T>                实体类型
      */
-    protected <T> void saveMultiValue(Class<?> type, List<T> beanList, String[] expectColumns, boolean nedDel) {
+    protected <T> void saveMultiValue(Class<?> type, List<T> beanList, String[] expectColumns, boolean deleteBeforeInsert) {
+        if (beanList == null || beanList.isEmpty()) {
+            return;
+        }
         List<MultiValueColumnInfo> multiValueList = SqlBuilderUtils.getEntityInfo(type).getMultiValue();
         if (multiValueList.isEmpty()) {
             return;
         }
-        List<String> columns = Arrays.asList(Optional.ofNullable(expectColumns).orElse(new String[0]));
-        Map<Integer, Object> idValMap = new HashMap<>(beanList.size());
+        List<String> columns = expectColumns == null ? Collections.emptyList() : Arrays.asList(expectColumns);
+        SqlType sqlType = deleteBeforeInsert ? SqlType.UPDATE : SqlType.INSERT;
         for (MultiValueColumnInfo columnInfo : multiValueList) {
             String columnName = columnInfo.getColumnName();
             // !columns.isEmpty() 是指有指定需要更新的字段名  !columns.contains(columnName) 多值字段不包含在指定更新的列内
             if (!columns.isEmpty() && !columns.contains(columnName)) {
                 continue;
             }
-            Map<Object, List<Object>> data = new HashMap<>();
+            // 仅收集当前列实际有值的对象，删除时绝不能使用其他列的累计主键
+            Map<Object, List<Object>> data = new LinkedHashMap<>();
             for (T bean : beanList) {
-                Object value = SqlBuilderUtils.getColumnValue(columnInfo, bean, SqlType.INSERT);
+                if (bean == null) {
+                    continue;
+                }
+                Object value = SqlBuilderUtils.getColumnValue(columnInfo, bean, sqlType);
                 if (value == null) {
                     continue;
                 }
-                Object fk = Optional.ofNullable(idValMap.get(bean.hashCode())).orElseGet(() -> {
-                    Object idValue = SqlBuilderUtils.getIdValue(type, bean);
-                    idValMap.put(bean.hashCode(), idValue);
-                    return idValue;
-                });
+                if (!(value instanceof List)) {
+                    throw new SqlBuilderException("多值字段 " + columnName + " 的类型必须是 java.util.List");
+                }
+                Object fk = SqlBuilderUtils.getIdValue(type, bean);
+                if (fk == null) {
+                    throw new SqlBuilderException("多值字段保存失败：实体 " + type.getName() + " 的主键不能为空");
+                }
                 data.put(fk, (List) value);
             }
             if (data.isEmpty()) {
                 continue;
             }
 
-            if (nedDel) {
-                StringBuilder delSql = new StringBuilder(64)
-                        .append("delete from ")
-                        .append(columnInfo.getTable())
-                        .append(" where ").append(columnInfo.getFk()).append(" in (");
-                int dataSize = data.size();
-                for (int i = 0; i < dataSize; i++) {
-                    delSql.append('?');
-                    if (i < dataSize - 1) {
-                        delSql.append(',');
+            if (deleteBeforeInsert) {
+                List<Object> idList = new ArrayList<>(data.keySet());
+                for (int start = 0; start < idList.size(); start += IN_BATCH_SIZE) {
+                    List<Object> chunk = idList.subList(start, Math.min(start + IN_BATCH_SIZE, idList.size()));
+                    StringBuilder delSql = new StringBuilder(64)
+                            .append("delete from ")
+                            .append(columnInfo.getTable())
+                            .append(" where ").append(columnInfo.getFk()).append(" in (");
+                    for (int i = 0; i < chunk.size(); i++) {
+                        delSql.append(i == 0 ? "?" : ",?");
+                    }
+                    delSql.append(")");
+                    Object[] idValueArr = chunk.toArray();
+                    logSql(delSql.toString());
+                    logParams(idValueArr);
+                    try {
+                        jdbcTemplate.update(delSql.toString(), idValueArr);
+                    } catch (DataAccessException e) {
+                        throw new SqlBuilderException("多值字段保存失败，子表：" + columnInfo.getTable(), e);
                     }
                 }
-                delSql.append(")");
-                Object[] idValueArr = idValMap.values().toArray(new Object[0]);
-                if (logger.isDebugEnabled()) {
-                    logger.debug("sql = " + delSql);
-                    logger.debug("params = " + objToStr(idValueArr));
-                }
-                jdbcTemplate.update(delSql.toString(), idValueArr);
             }
 
             StringBuilder insertSql = new StringBuilder(64)
@@ -938,13 +1080,61 @@ public class SqlExecutor implements InitializingBean {
                 }
             }
             if (!allRows.isEmpty()) {
-                if (logger.isDebugEnabled()) {
-                    logger.debug("sql = " + insertSql);
-                    logger.debug("params = " + objToStr(allRows));
+                logSql(insertSql.toString());
+                logParams(allRows);
+                try {
+                    jdbcTemplate.batchUpdate(insertSql.toString(), allRows);
+                } catch (DataAccessException e) {
+                    throw new SqlBuilderException("多值字段保存失败，子表：" + columnInfo.getTable(), e);
                 }
-                jdbcTemplate.batchUpdate(insertSql.toString(), allRows);
             }
         }
+    }
+
+    private int sumEffect(int[] effects) {
+        if (effects == null) {
+            return 0;
+        }
+        int sum = 0;
+        for (int effect : effects) {
+            if (effect == Statement.SUCCESS_NO_INFO) {
+                sum++;
+            } else if (effect == Statement.EXECUTE_FAILED) {
+                continue;
+            } else if (effect > 0) {
+                sum += effect;
+            }
+        }
+        return sum;
+    }
+
+    private void logSql(String sql) {
+        if (logger.isDebugEnabled()) {
+            logger.debug("sql = " + sql);
+        }
+    }
+
+    private void logParams(Object params) {
+        if (logger.isDebugEnabled()) {
+            if (logParams) {
+                logger.debug("params = " + objToStr(params));
+            } else {
+                logger.debug("params count = " + paramSize(params));
+            }
+        }
+    }
+
+    private int paramSize(Object params) {
+        if (params == null) {
+            return 0;
+        }
+        if (params.getClass().isArray()) {
+            return Array.getLength(params);
+        }
+        if (params instanceof Collection) {
+            return ((Collection) params).size();
+        }
+        return 1;
     }
 
     private String objToStr(Object obj) {

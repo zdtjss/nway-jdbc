@@ -6,15 +6,13 @@ import com.nway.spring.jdbc.sql.fill.NoneFillStrategy;
 import com.nway.spring.jdbc.sql.function.SFunction;
 import com.nway.spring.jdbc.sql.meta.ColumnInfo;
 import com.nway.spring.jdbc.sql.meta.EntityInfo;
+import com.nway.spring.jdbc.sql.meta.MultiValueColumnInfo;
 import com.nway.spring.jdbc.sql.permission.NonePermissionStrategy;
 import com.nway.spring.jdbc.sql.permission.WhereCondition;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.ObjectUtils;
 
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -23,16 +21,22 @@ import java.util.stream.Collectors;
  */
 public class BatchUpdateBuilder implements ISqlBuilder {
 
-    private Class beanClass;
+    private final Class beanClass;
     protected List<?> data;
     private String tableName;
     private final List<Object> param = new ArrayList<>();
     protected final List<String> columnNameList = new ArrayList<>();
     protected final List<CondExp> whereCondList = new ArrayList<>();
     /**
-     * getSql() 结果缓存，保证多次调用幂等（makeSqlParam 会向 param 累积数据）
+     * 是否允许无 where 条件的全表更新，默认 false
      */
-    private String cachedSql;
+    private boolean allowFullTable = false;
+    /**
+     * getSql()/getParam() 共用一次初始化
+     */
+    private boolean inited = false;
+    private boolean hasUpdateColumns = false;
+    private String sql;
 
     public BatchUpdateBuilder(Class<?> beanClass) {
         this.beanClass = beanClass;
@@ -52,6 +56,14 @@ public class BatchUpdateBuilder implements ISqlBuilder {
     }
 
     /**
+     * 是否允许无 where 条件的全表更新，默认 false
+     */
+    public BatchUpdateBuilder allowFullTable(boolean allowFullTable) {
+        this.allowFullTable = allowFullTable;
+        return this;
+    }
+
+    /**
      * 只支持and连接，对于SqlOperator建议慎重使用范围类，最好只使用SqlOperator.EQ类型
      *
      * @return
@@ -61,61 +73,114 @@ public class BatchUpdateBuilder implements ISqlBuilder {
         return this;
     }
 
-    @Override
-    public String getSql() {
-        if (cachedSql != null) {
-            return cachedSql;
+    private void init() {
+        if (inited) {
+            return;
         }
-
-        // 组织sql参数
-        makeSqlParam();
-
-        StringBuilder sql = new StringBuilder();
-
-        sql.append("update ").append(getTableName()).append(" set ");
-        int initLength = sql.length();
-
-        List<String> columnList = getColumnNameList(SqlBuilderUtils.getEntityInfo(beanClass));
-        for (String col : columnList) {
-            sql.append(col).append(" = ?,");
-        }
-        if (sql.length() > initLength) {
-            sql.deleteCharAt(sql.length() - 1);
-        }
-        sql.append(" where ");
-        for (int i = 0; i < whereCondList.size(); i++) {
-            if (i != 0) {
-                sql.append(" and ");
-            }
-            CondExp condExp = whereCondList.get(i);
-            sql.append(condExp.column).append(' ').append(condExp.operator);
-            if (!(SqlOperator.IS_NULL.getOperator().equals(condExp.operator)
-                    || SqlOperator.IS_NOT_NULL.getOperator().equals(condExp.operator))) {
-                sql.append(' ').append('?');
-            }
+        inited = true;
+        if (data == null || data.isEmpty()) {
+            throw new SqlBuilderException("批量更新失败，批量更新的数据不能为空");
         }
 
         EntityInfo entityInfo = SqlBuilderUtils.getEntityInfo(beanClass);
+        List<String> columnList = getColumnNameList(entityInfo);
+        this.hasUpdateColumns = !columnList.isEmpty();
+        if (!this.hasUpdateColumns) {
+            // 仅更新多值字段时，主表无可 SET 字段，由调用方直接保存子表
+            return;
+        }
+        Map<String, ColumnInfo> columnMap = entityInfo.getColumnMap().values().stream()
+                .collect(Collectors.toMap(ColumnInfo::getColumnName, Function.identity()));
+
+        // 组织sql参数：SET 值 -> where 条件值 -> 权限条件值
+        List<List<Object>> batchParam = new ArrayList<>(data.size());
+        for (int i = 0; i < data.size(); i++) {
+            batchParam.add(new ArrayList<>());
+        }
+        for (String column : columnList) {
+            ColumnInfo columnInfo = columnMap.get(column);
+            if (columnInfo == null) {
+                throw new SqlBuilderException("批量更新失败，字段 " + column + " 未映射到实体 " + beanClass.getName() + " 的属性");
+            }
+            for (int i = 0; i < data.size(); i++) {
+                batchParam.get(i).add(SqlBuilderUtils.getColumnValue(columnInfo, data.get(i), SqlType.UPDATE));
+            }
+        }
+
+        StringBuilder sqlBuilder = new StringBuilder(128);
+        sqlBuilder.append("update ").append(getTableName()).append(" set ");
+        for (int i = 0; i < columnList.size(); i++) {
+            if (i > 0) {
+                sqlBuilder.append(',');
+            }
+            sqlBuilder.append(columnList.get(i)).append(" = ?");
+        }
+
+        StringBuilder whereSql = new StringBuilder(64);
+        for (CondExp condExp : whereCondList) {
+            if (whereSql.length() > 0) {
+                whereSql.append(" and ");
+            }
+            whereSql.append(condExp.column).append(' ').append(condExp.operator);
+            if (!(SqlOperator.IS_NULL.getOperator().equals(condExp.operator)
+                    || SqlOperator.IS_NOT_NULL.getOperator().equals(condExp.operator))) {
+                whereSql.append(' ').append('?');
+                ColumnInfo columnInfo = columnMap.get(condExp.column);
+                if (columnInfo == null) {
+                    throw new SqlBuilderException("批量更新失败，条件字段 " + condExp.column + " 未映射到实体 " + beanClass.getName() + " 的属性");
+                }
+                for (int i = 0; i < data.size(); i++) {
+                    batchParam.get(i).add(SqlBuilderUtils.getColumnValue(columnInfo, data.get(i), SqlType.UPDATE));
+                }
+            }
+        }
+
         for (ColumnInfo columnInfo : entityInfo.getColumnMap().values()) {
             if (columnInfo.getPermissionStrategy().getClass() == NonePermissionStrategy.class) {
                 continue;
             }
             WhereCondition whereCondition = SqlBuilderUtils.getWhereCondition(SqlType.UPDATE, columnInfo);
             if (whereCondition != null && whereCondition.getExpr().length() > 0) {
-                sql.append(whereCondList.isEmpty() ? " " : " and ").append(whereCondition.getExpr()).append(' ');
-                for (int i = 0; i < this.data.size(); i++) {
+                whereSql.append(whereSql.length() == 0 ? "" : " and ").append(whereCondition.getExpr());
+                for (List<Object> rowParam : batchParam) {
                     if (whereCondition.getValue() instanceof Collection) {
-                        ((List<Object>) this.param.get(i)).addAll((Collection) whereCondition.getValue());
+                        rowParam.addAll((Collection) whereCondition.getValue());
                     } else if (ObjectUtils.isArray(whereCondition.getValue())) {
-                        ((List<Object>) this.param.get(i)).addAll(CollectionUtils.arrayToList(whereCondition.getValue()));
+                        rowParam.addAll(CollectionUtils.arrayToList(whereCondition.getValue()));
                     } else {
-                        ((List<Object>) this.param.get(i)).add(whereCondition.getValue());
+                        rowParam.add(whereCondition.getValue());
                     }
                 }
             }
         }
-        cachedSql = sql.toString();
-        return cachedSql;
+
+        if (whereSql.length() == 0) {
+            if (!allowFullTable) {
+                throw new SqlBuilderException("批量更新必须指定 where 条件；如确需全表更新，请调用 allowFullTable(true)");
+            }
+        } else {
+            sqlBuilder.append(" where ").append(whereSql);
+        }
+
+        this.param.addAll(batchParam);
+        this.sql = sqlBuilder.toString();
+    }
+
+    /**
+     * 是否存在需要更新到主表的字段（多值字段只在子表保存）
+     */
+    public boolean hasUpdateColumns() {
+        init();
+        return hasUpdateColumns;
+    }
+
+    @Override
+    public String getSql() {
+        init();
+        if (!hasUpdateColumns) {
+            throw new SqlBuilderException("批量更新失败，实体 " + beanClass.getName() + " 没有可更新的字段");
+        }
+        return sql;
     }
 
     @Override
@@ -125,6 +190,7 @@ public class BatchUpdateBuilder implements ISqlBuilder {
 
     @Override
     public List<Object> getParam() {
+        init();
         return param.stream().map(e -> ((List<Object>) e).toArray()).collect(Collectors.toList());
     }
 
@@ -134,6 +200,7 @@ public class BatchUpdateBuilder implements ISqlBuilder {
 
     @Override
     public void setTableName(String tableName) {
+        SqlBuilderUtils.checkIdentifier(tableName);
         this.tableName = tableName;
     }
 
@@ -141,47 +208,45 @@ public class BatchUpdateBuilder implements ISqlBuilder {
         return data;
     }
 
-    private void makeSqlParam() {
-        int dataSize = this.data.size();
-        List<List<Object>> batchParam = new ArrayList<>(dataSize);
-        for (int i = 0; i < dataSize; i++) {
-            batchParam.add(new ArrayList<>());
-        }
-        EntityInfo entityInfo = SqlBuilderUtils.getEntityInfo(beanClass);
-        List<String> columnList = getColumnNameList(entityInfo);
-        Map<String, ColumnInfo> columnMap = entityInfo.getColumnMap().values().stream().collect(Collectors.toMap(ColumnInfo::getColumnName, Function.identity()));
-        for (String column : columnList) {
-            ColumnInfo columnInfo = columnMap.get(column);
-            for (int i = 0; i < dataSize; i++) {
-                Object columnValue = SqlBuilderUtils.getColumnValue(columnInfo, this.data.get(i), SqlType.UPDATE);
-                batchParam.get(i).add(columnValue);
-            }
-        }
-        for (CondExp condExp : whereCondList) {
-            if (SqlOperator.IS_NULL.getOperator().equals(condExp.operator)
-                    || SqlOperator.IS_NOT_NULL.getOperator().equals(condExp.operator)) {
-                continue;
-            }
-            ColumnInfo columnInfo = columnMap.get(condExp.column);
-            for (int i = 0; i < dataSize; i++) {
-                Object columnValue = SqlBuilderUtils.getColumnValue(columnInfo, this.data.get(i), SqlType.UPDATE);
-                batchParam.get(i).add(columnValue);
-            }
-        }
-        this.param.addAll(batchParam);
+    /**
+     * 返回显式指定的列清单（可能为空，表示更新除主键外的全部字段）
+     */
+    public List<String> getColumns() {
+        return Collections.unmodifiableList(columnNameList);
     }
 
     private List<String> getColumnNameList(EntityInfo entityInfo) {
-        List<String> columnList = columnNameList.size() != 0 ? columnNameList : SqlBuilderUtils.getColumnsWithoutId(beanClass);
-        for (ColumnInfo columnInfo : entityInfo.getColumnMap().values()) {
-            if (!NoneFillStrategy.class.equals(columnInfo.getFillStrategy().getClass())
-                    && columnInfo.getFillStrategy().isSupport(SqlType.UPDATE)) {
-                if(!columnList.contains(columnInfo.getColumnName())) {
-                    columnList.add(columnInfo.getColumnName());
+        List<String> columnList;
+        if (!columnNameList.isEmpty()) {
+            columnList = new ArrayList<>(columnNameList);
+        } else {
+            columnList = new ArrayList<>(SqlBuilderUtils.getColumnsWithoutId(beanClass));
+            for (ColumnInfo columnInfo : entityInfo.getColumnMap().values()) {
+                if (!NoneFillStrategy.class.equals(columnInfo.getFillStrategy().getClass())
+                        && columnInfo.getFillStrategy().isSupport(SqlType.UPDATE)
+                        && !isMultiValueColumn(entityInfo, columnInfo.getColumnName())) {
+                    if (!columnList.contains(columnInfo.getColumnName())) {
+                        columnList.add(columnInfo.getColumnName());
+                    }
                 }
             }
         }
+        columnList.remove(entityInfo.getId().getColumnName());
+        for (int i = columnList.size() - 1; i >= 0; i--) {
+            if (isMultiValueColumn(entityInfo, columnList.get(i))) {
+                columnList.remove(i);
+            }
+        }
         return columnList;
+    }
+
+    private boolean isMultiValueColumn(EntityInfo entityInfo, String columnName) {
+        for (MultiValueColumnInfo columnInfo : entityInfo.getMultiValue()) {
+            if (columnInfo.getColumnName().equals(columnName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static class CondExp {

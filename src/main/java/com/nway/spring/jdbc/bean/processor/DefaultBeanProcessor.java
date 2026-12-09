@@ -2,17 +2,20 @@ package com.nway.spring.jdbc.bean.processor;
 
 import org.springframework.dao.IncorrectResultSizeDataAccessException;
 import org.springframework.jdbc.support.JdbcUtils;
+import org.springframework.util.ConcurrentReferenceHashMap;
 
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 public class DefaultBeanProcessor implements BeanProcessor {
 
-    private static final ConcurrentMap<String, DefaultRowMapper<?>> localCache = new ConcurrentHashMap<>(256);
+    /**
+     * 使用软引用缓存，避免热部署时 Class/Field 滞留导致类加载器泄漏
+     */
+    private static final ConcurrentMap<String, DefaultRowMapper<?>> localCache = new ConcurrentReferenceHashMap<>(256);
 
     @Override
     public <T> List<T> toBeanList(ResultSet rs, Class<T> mappedClass) throws SQLException {
@@ -62,6 +65,9 @@ public class DefaultBeanProcessor implements BeanProcessor {
         return sb.toString();
     }
 
+    /**
+     * 列标签统一转小写，兼容 Oracle/H2/DB2 等返回大写列标签的数据库
+     */
     private Map<String, Integer> getColumnIndex(ResultSet rs) throws SQLException {
 
         ResultSetMetaData rsmd = rs.getMetaData();
@@ -69,7 +75,7 @@ public class DefaultBeanProcessor implements BeanProcessor {
         Map<String, Integer> columnIndex = new LinkedHashMap<>(columnCount);
 
         for (int index = 1; index <= columnCount; index++) {
-            String column = JdbcUtils.lookupColumnName(rsmd, index);
+            String column = JdbcUtils.lookupColumnName(rsmd, index).toLowerCase(Locale.ROOT);
             columnIndex.put(column, index);
         }
         return columnIndex;

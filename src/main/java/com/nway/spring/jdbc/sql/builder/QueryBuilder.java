@@ -9,7 +9,6 @@ import com.nway.spring.jdbc.sql.permission.WhereCondition;
 
 import java.util.*;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQueryBuilder {
@@ -20,9 +19,9 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
     private final List<String> multiValColumn = new ArrayList<>();
     private final Map<String, Collection<?>> selectMultiParamMap = new LinkedHashMap<>();
     /**
-     * getSql() 结果缓存，保证多次调用幂等（构建过程会向 where/param 追加条件）
+     * mvIn 生成的 exists 条件是否已追加（getSql 可多次调用）
      */
-    private String cachedSql;
+    private boolean multiConditionInited = false;
 
     public QueryBuilder(Class<?> beanClass) {
         super(beanClass);
@@ -78,97 +77,160 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
     }
 
     public <T> QueryBuilder mvIn(SFunction<T, ?> field, Collection<?> params) {
-        if (!isInvalid(params)) {
-            String column = SqlBuilderUtils.getColumn(beanClass, field);
-            selectMultiParamMap.put(column, params);
+        String column = SqlBuilderUtils.getColumn(beanClass, field);
+        MultiValueColumnInfo multiValueColumnInfo = findMultiValueColumn(column);
+        if (multiValueColumnInfo == null) {
+            throw new SqlBuilderException("字段 " + column + " 不是单字段多值字段，不能使用 mvIn");
         }
+        if (params == null) {
+            throw new IllegalArgumentException("mvIn 集合参数不能为 null");
+        }
+        if (isInvalid(params)) {
+            return this;
+        }
+        if (params.isEmpty()) {
+            // 空集合表示没有匹配值
+            appendCondition(new WhereCondition("1 = 0", Collections.emptyList()));
+            return this;
+        }
+        selectMultiParamMap.put(column, params);
+        multiConditionInited = false;
         return this;
     }
 
+    private MultiValueColumnInfo findMultiValueColumn(String column) {
+        for (MultiValueColumnInfo columnInfo : SqlBuilderUtils.getEntityInfo(beanClass).getMultiValue()) {
+            if (columnInfo.getColumnName().equals(column)) {
+                return columnInfo;
+            }
+        }
+        return null;
+    }
+
     public List<String> getColumns() {
-        return columns;
+        return Collections.unmodifiableList(columns);
     }
 
     @Override
     public List<String> getMultiValColumn() {
-        return multiValColumn;
+        return Collections.unmodifiableList(multiValColumn);
     }
 
     public QueryBuilder groupBy(String... column) {
+        if (column == null || column.length == 0) {
+            return this;
+        }
         afterWhere.append(" group by ").append(String.join(",", column));
         return this;
     }
 
     @SafeVarargs
     public final <T, R> QueryBuilder groupBy(SFunction<T, R>... columns) {
-        afterWhere.append(" group by ");
-        for (SFunction<T, R> column : columns) {
-            afterWhere.append(SqlBuilderUtils.getColumn(beanClass, column)).append(",");
+        if (columns == null || columns.length == 0) {
+            return this;
         }
-        afterWhere.deleteCharAt(afterWhere.length() - 1);
+        afterWhere.append(" group by ");
+        for (int i = 0; i < columns.length; i++) {
+            if (i > 0) {
+                afterWhere.append(',');
+            }
+            afterWhere.append(SqlBuilderUtils.getColumn(beanClass, columns[i]));
+        }
         return this;
     }
 
     @SafeVarargs
     public final <T, R> QueryBuilder orderBy(SFunction<T, R>... columns) {
-        afterWhere.append(" order by ");
-        for (SFunction<T, R> column : columns) {
-            afterWhere.append(SqlBuilderUtils.getColumn(beanClass, column)).append(",");
+        if (columns == null || columns.length == 0) {
+            return this;
         }
-        afterWhere.deleteCharAt(afterWhere.length() - 1);
+        appendOrderByPrefix();
+        for (int i = 0; i < columns.length; i++) {
+            if (i > 0) {
+                afterWhere.append(',');
+            }
+            afterWhere.append(SqlBuilderUtils.getColumn(beanClass, columns[i]));
+        }
         return this;
     }
 
     public QueryBuilder orderBy(String... columns) {
-        afterWhere.append(" order by ");
-        for (String column : columns) {
-            afterWhere.append(column).append(",");
+        if (columns == null || columns.length == 0) {
+            return this;
         }
-        afterWhere.deleteCharAt(afterWhere.length() - 1);
+        appendOrderByPrefix();
+        afterWhere.append(String.join(",", columns));
         return this;
     }
 
     public <T, R> QueryBuilder andOrderByAsc(SFunction<T, R> column) {
-        afterWhere.append(",").append(SqlBuilderUtils.getColumn(beanClass, column)).append(" asc");
+        appendOrderColumn(SqlBuilderUtils.getColumn(beanClass, column), true);
         return this;
     }
 
     public QueryBuilder andOrderByAsc(String... columns) {
-        for (String column : columns) {
-            afterWhere.append(",").append(column).append(" asc");
+        if (columns != null) {
+            for (String column : columns) {
+                appendOrderColumn(column, true);
+            }
         }
         return this;
     }
 
     @SafeVarargs
     public final <T, R> QueryBuilder orderByDesc(SFunction<T, R>... columns) {
-        afterWhere.append(" order by ");
-        for (SFunction<T, R> column : columns) {
-            afterWhere.append(SqlBuilderUtils.getColumn(beanClass, column)).append(" desc,");
+        if (columns == null || columns.length == 0) {
+            return this;
         }
-        afterWhere.deleteCharAt(afterWhere.length() - 1);
+        appendOrderByPrefix();
+        for (int i = 0; i < columns.length; i++) {
+            if (i > 0) {
+                afterWhere.append(',');
+            }
+            afterWhere.append(SqlBuilderUtils.getColumn(beanClass, columns[i])).append(" desc");
+        }
         return this;
     }
 
     public QueryBuilder orderByDesc(String... columns) {
-        afterWhere.append(" order by ");
-        for (String column : columns) {
-            afterWhere.append(column).append(" desc,");
+        if (columns == null || columns.length == 0) {
+            return this;
         }
-        afterWhere.deleteCharAt(afterWhere.length() - 1);
+        appendOrderByPrefix();
+        for (int i = 0; i < columns.length; i++) {
+            if (i > 0) {
+                afterWhere.append(',');
+            }
+            afterWhere.append(columns[i]).append(" desc");
+        }
         return this;
     }
 
     public <T, R> QueryBuilder andOrderByDesc(SFunction<T, R> column) {
-        afterWhere.append(",").append(SqlBuilderUtils.getColumn(beanClass, column)).append(" desc");
+        appendOrderColumn(SqlBuilderUtils.getColumn(beanClass, column), false);
         return this;
     }
 
     public QueryBuilder andOrderByDesc(String... columns) {
-        for (String column : columns) {
-            afterWhere.append(",").append(column).append(" desc");
+        if (columns != null) {
+            for (String column : columns) {
+                appendOrderColumn(column, false);
+            }
         }
         return this;
+    }
+
+    private void appendOrderByPrefix() {
+        if (afterWhere.indexOf(" order by ") < 0) {
+            afterWhere.append(" order by ");
+        } else {
+            afterWhere.append(',');
+        }
+    }
+
+    private void appendOrderColumn(String column, boolean asc) {
+        appendOrderByPrefix();
+        afterWhere.append(column).append(asc ? " asc" : " desc");
     }
 
     public QueryBuilder having(Consumer<QueryBuilder> whereBuilder) {
@@ -178,17 +240,27 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
         // where 的长度
         if (sql.length() > 7) {
             afterWhere.append(" having ").append(lq.getWhere().substring(7));
-            param.addAll(lq.getParam());
+            // 使用子构建器的原始参数，避免触发子构建器的权限条件初始化
+            param.addAll(lq.param);
         }
         return thisObj;
     }
 
     @Override
     public String getSql() {
-        if (cachedSql == null) {
-            cachedSql = getSelectStmt() + super.getSql();
+        // 不缓存 SQL：保证 getSql() 之后新增的条件、排序等仍能生效
+        discardPendingOr();
+        if (!this.ignorePower) {
+            initPermission();
         }
-        return cachedSql;
+        return getSelectStmt() + super.getSql();
+    }
+
+    @Override
+    public List<Object> getParam() {
+        // 确保 mvIn 等条件参数先于参数读取初始化
+        getSql();
+        return super.getParam();
     }
 
     private String getSelectStmt() {
@@ -212,9 +284,12 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
                     .append(" from ").append(getTableName());
         }
 
-        if (!selectMultiParamMap.isEmpty()) {
-            List<MultiValueColumnInfo> multiValueList = SqlBuilderUtils.getEntityInfo(getBeanClass()).getMultiValue();
-            Map<String, MultiValueColumnInfo> mvColMap = multiValueList.stream().collect(Collectors.toMap(MultiValueColumnInfo::getColumnName, Function.identity()));
+        if (!selectMultiParamMap.isEmpty() && !multiConditionInited) {
+            multiConditionInited = true;
+            Map<String, MultiValueColumnInfo> mvColMap = new HashMap<>();
+            for (MultiValueColumnInfo columnInfo : SqlBuilderUtils.getEntityInfo(getBeanClass()).getMultiValue()) {
+                mvColMap.put(columnInfo.getColumnName(), columnInfo);
+            }
 
             // 主表别名，exists 子查询中引用
             sql.append(" t0");
@@ -223,6 +298,9 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
             for (Map.Entry<String, Collection<?>> entry : selectMultiParamMap.entrySet()) {
                 String alias = "t" + aliasIdx++;
                 MultiValueColumnInfo multiValueColumnInfo = mvColMap.get(entry.getKey());
+                if (multiValueColumnInfo == null) {
+                    throw new SqlBuilderException("字段 " + entry.getKey() + " 不是单字段多值字段，不能使用 mvIn");
+                }
                 StringBuilder exists = new StringBuilder(64)
                         .append("exists (select 1 from ").append(multiValueColumnInfo.getTable()).append(' ').append(alias)
                         .append(" where ").append(alias).append('.').append(multiValueColumnInfo.getFk())

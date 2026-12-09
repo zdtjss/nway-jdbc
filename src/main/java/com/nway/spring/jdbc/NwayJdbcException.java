@@ -10,6 +10,10 @@ public class NwayJdbcException extends RuntimeException {
         super(cause);
     }
 
+    public NwayJdbcException(String message) {
+        super(message);
+    }
+
     public NwayJdbcException(String message, Throwable cause) {
         super(message, cause);
     }

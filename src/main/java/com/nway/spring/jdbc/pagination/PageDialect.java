@@ -3,10 +3,10 @@ package com.nway.spring.jdbc.pagination;
 public class PageDialect {
 
     private String sql;
-    private int firstParam;
-    private int secondParam;
+    private long firstParam;
+    private long secondParam;
 
-    public PageDialect(String sql, int firstParam, int secondParam) {
+    public PageDialect(String sql, long firstParam, long secondParam) {
         this.sql = sql;
         this.firstParam = firstParam;
         this.secondParam = secondParam;
@@ -20,19 +20,19 @@ public class PageDialect {
         this.sql = sql;
     }
 
-    public int getFirstParam() {
+    public long getFirstParam() {
         return firstParam;
     }
 
-    public void setFirstParam(int firstParam) {
+    public void setFirstParam(long firstParam) {
         this.firstParam = firstParam;
     }
 
-    public int getSecondParam() {
+    public long getSecondParam() {
         return secondParam;
     }
 
-    public void setSecondParam(int secondParam) {
+    public void setSecondParam(long secondParam) {
         this.secondParam = secondParam;
     }
 }

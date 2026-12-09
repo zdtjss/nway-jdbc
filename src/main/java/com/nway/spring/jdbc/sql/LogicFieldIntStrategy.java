@@ -9,7 +9,7 @@ public class LogicFieldIntStrategy extends LogicFieldStrategy {
 
     @Override
     public boolean isSupport(SqlType sqlType) {
-        return true;
+        return SqlType.INSERT == sqlType || SqlType.UPDATE == sqlType || SqlType.DELETE == sqlType;
     }
 
     @Override

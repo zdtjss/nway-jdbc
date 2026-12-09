@@ -28,6 +28,9 @@ public class InsertBuilder implements ISqlBuilder {
     }
 
     public InsertBuilder use(Object obj) {
+        if (obj == null) {
+            throw new IllegalArgumentException("插入对象不能为 null");
+        }
         EntityInfo entityInfo = SqlBuilderUtils.getEntityInfo(beanClass);
         List<String> columnList = entityInfo.getColumnList();
         Map<String, ColumnInfo> columnMap = entityInfo.getColumnMap().values().stream().collect(Collectors.toMap(ColumnInfo::getColumnName, Function.identity()));
@@ -46,6 +49,9 @@ public class InsertBuilder implements ISqlBuilder {
     public String getSql() {
         if (cachedSql != null) {
             return cachedSql;
+        }
+        if (columns.isEmpty()) {
+            throw new SqlBuilderException("插入失败，实体 " + beanClass.getName() + " 没有可写入的字段");
         }
         StringBuilder sql = new StringBuilder(64);
         sql.append("insert into ")
@@ -74,26 +80,7 @@ public class InsertBuilder implements ISqlBuilder {
 
     @Override
     public void setTableName(String tableName) {
+        SqlBuilderUtils.checkIdentifier(tableName);
         this.tableName = tableName;
-    }
-
-    public Object getKeyValue() {
-        int keyIdx = -1;
-        Object keyVal = null;
-        String idName = SqlBuilderUtils.getIdName(getBeanClass());
-        for (int i = 0; i < columns.size(); i++) {
-            String columnName = columns.get(i);
-            if (columnName.equals(idName)) {
-                keyIdx = i;
-                break;
-            }
-        }
-        if (keyIdx != -1) {
-            keyVal = getParam().get(keyIdx);
-        }
-        if (Long.valueOf(0).equals(keyVal) || Integer.valueOf(0).equals(keyVal)) {
-            keyVal = null;
-        }
-        return keyVal;
     }
 }

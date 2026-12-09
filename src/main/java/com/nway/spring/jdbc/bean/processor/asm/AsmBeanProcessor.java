@@ -1,21 +1,25 @@
 package com.nway.spring.jdbc.bean.processor.asm;
 
 import com.nway.spring.jdbc.bean.processor.BeanProcessor;
+import com.nway.spring.jdbc.bean.processor.DefaultRowMapper;
 import org.springframework.dao.IncorrectResultSizeDataAccessException;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.support.JdbcUtils;
+import org.springframework.util.ConcurrentReferenceHashMap;
 
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Function;
 
 public class AsmBeanProcessor implements BeanProcessor {
 
-    private static final ConcurrentMap<String, AsmRowMapper<?>> localCache = new ConcurrentHashMap<>(256);
+    /**
+     * 使用软引用缓存，避免热部署时生成的 Mapper 类与类加载器无法释放
+     */
+    private static final ConcurrentMap<String, RowMapper<?>> localCache = new ConcurrentReferenceHashMap<>(256);
 
     private Function<ResultSet, String> sqlExtractor;
 
@@ -49,7 +53,6 @@ public class AsmBeanProcessor implements BeanProcessor {
         this.sqlExtractor = extractor;
     }
 
-    @SuppressWarnings("unchecked")
     private <T> RowMapper<T> getMapper(ResultSet rs, Class<T> mappedClass) throws SQLException {
 
         String cacheKey = null;
@@ -64,37 +67,47 @@ public class AsmBeanProcessor implements BeanProcessor {
         }
 
         // Fast path: cache hit (no locking, no allocation)
-        AsmRowMapper<T> mapper = (AsmRowMapper<T>) localCache.get(cacheKey);
+        RowMapper<T> mapper = (RowMapper<T>) localCache.get(cacheKey);
         if (mapper != null) {
             return mapper;
+        }
+
+        if (columnIndexMap == null) {
+            columnIndexMap = getColumnIndex(rs);
+        }
+
+        // 不支持的字段类型/setter/匿名类等场景回退到反射映射，保证功能正确
+        if (!AsmRowMapper.isSupported(mappedClass, columnIndexMap)) {
+            RowMapper<T> fallbackMapper = new DefaultRowMapper<>(mappedClass, columnIndexMap);
+            RowMapper<T> existing = (RowMapper<T>) localCache.putIfAbsent(cacheKey, fallbackMapper);
+            return existing != null ? (RowMapper<T>) existing : fallbackMapper;
         }
 
         // Slow path: generate ASM mapper. Use putIfAbsent to avoid blocking other buckets
         // during bytecode generation. Accept rare duplicate generation at startup over
         // holding a bucket lock for ~5ms during ASM class creation.
-        if (columnIndexMap == null) {
-            columnIndexMap = getColumnIndex(rs);
-        }
-        AsmRowMapper<T> newMapper = new AsmRowMapper<>(mappedClass, columnIndexMap);
-        AsmRowMapper<T> existing = (AsmRowMapper<T>) localCache.putIfAbsent(cacheKey, newMapper);
-        return existing != null ? existing : newMapper;
+        RowMapper<T> newMapper = new AsmRowMapper<>(mappedClass, columnIndexMap);
+        RowMapper<T> existing = (RowMapper<T>) localCache.putIfAbsent(cacheKey, newMapper);
+        return existing != null ? (RowMapper<T>) existing : newMapper;
     }
 
     /**
-     * Build cache key using class name + sorted column names.
-     * Uses Arrays.sort + StringBuilder to avoid Stream object allocation.
+     * Build cache key using class name + column name + position.
+     * Positions must be included: the generated mapper hard-codes rs.getX(index),
+     * so the same column set in a different order must not share a mapper.
      */
     private String buildCacheKey(Class<?> clazz, LinkedHashMap<String, Integer> columnIndexMap) {
-        String[] keys = columnIndexMap.keySet().toArray(new String[0]);
-        Arrays.sort(keys);
-        StringBuilder sb = new StringBuilder(clazz.getName().length() + keys.length * 16);
+        StringBuilder sb = new StringBuilder(clazz.getName().length() + columnIndexMap.size() * 16);
         sb.append(clazz.getName());
-        for (String key : keys) {
-            sb.append('|').append(key);
+        for (Map.Entry<String, Integer> entry : columnIndexMap.entrySet()) {
+            sb.append('|').append(entry.getKey()).append(':').append(entry.getValue());
         }
         return sb.toString();
     }
 
+    /**
+     * 列标签统一转小写，兼容 Oracle/H2/DB2 等返回大写列标签的数据库
+     */
     private LinkedHashMap<String, Integer> getColumnIndex(ResultSet rs) throws SQLException {
 
         ResultSetMetaData rsmd = rs.getMetaData();
@@ -102,7 +115,7 @@ public class AsmBeanProcessor implements BeanProcessor {
         LinkedHashMap<String, Integer> columnIndex = new LinkedHashMap<>(columnCount);
 
         for (int index = 1; index <= columnCount; index++) {
-            columnIndex.put(JdbcUtils.lookupColumnName(rsmd, index), index);
+            columnIndex.put(JdbcUtils.lookupColumnName(rsmd, index).toLowerCase(Locale.ROOT), index);
         }
         return columnIndex;
     }

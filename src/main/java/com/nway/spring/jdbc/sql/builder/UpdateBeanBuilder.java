@@ -6,6 +6,7 @@ import com.nway.spring.jdbc.sql.fill.NoneFillStrategy;
 import com.nway.spring.jdbc.sql.function.SFunction;
 import com.nway.spring.jdbc.sql.meta.ColumnInfo;
 import com.nway.spring.jdbc.sql.meta.EntityInfo;
+import com.nway.spring.jdbc.sql.meta.MultiValueColumnInfo;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -28,6 +29,11 @@ public class UpdateBeanBuilder extends SqlBuilder<UpdateBeanBuilder> {
 
     public UpdateBeanBuilder(Object obj) {
         super(obj.getClass());
+        this.obj = obj;
+    }
+
+    public UpdateBeanBuilder(Class<?> beanClass, Object obj) {
+        super(beanClass);
         this.obj = obj;
     }
 
@@ -59,6 +65,9 @@ public class UpdateBeanBuilder extends SqlBuilder<UpdateBeanBuilder> {
         Map<String, ColumnInfo> columnMap = entityInfo.getColumnMap().values().stream().collect(Collectors.toMap(ColumnInfo::getColumnName, Function.identity()));
         for (String column : columnList) {
             ColumnInfo columnInfo = columnMap.get(column);
+            if (columnInfo == null) {
+                throw new SqlBuilderException("更新失败，字段 " + column + " 未映射到实体 " + beanClass.getName() + " 的属性");
+            }
             if (entityInfo.getId() == columnInfo) {
                 continue;
             }
@@ -71,16 +80,46 @@ public class UpdateBeanBuilder extends SqlBuilder<UpdateBeanBuilder> {
     }
 
     private List<String> getColumnNameList(EntityInfo entityInfo) {
-        List<String> columnList = columnNameList.size() != 0 ? columnNameList : SqlBuilderUtils.getColumnsWithoutId(beanClass);
-        for (ColumnInfo columnInfo : entityInfo.getColumnMap().values()) {
-            if (!NoneFillStrategy.class.equals(columnInfo.getFillStrategy().getClass())
-                    && columnInfo.getFillStrategy().isSupport(SqlType.UPDATE)) {
-                if (!columnList.contains(columnInfo.getColumnName())) {
-                    columnList.add(columnInfo.getColumnName());
+        List<String> columnList = columnNameList.isEmpty()
+                ? new ArrayList<>(SqlBuilderUtils.getColumnsWithoutId(beanClass))
+                : new ArrayList<>(columnNameList);
+        // 主键与多值字段不参与主表 SET
+        columnList.remove(entityInfo.getId().getColumnName());
+        for (int i = columnList.size() - 1; i >= 0; i--) {
+            if (isMultiValueColumn(entityInfo, columnList.get(i))) {
+                columnList.remove(i);
+            }
+        }
+        // 显式指定的列清单不再自动追加填充列
+        if (columnNameList.isEmpty()) {
+            for (ColumnInfo columnInfo : entityInfo.getColumnMap().values()) {
+                if (!NoneFillStrategy.class.equals(columnInfo.getFillStrategy().getClass())
+                        && columnInfo.getFillStrategy().isSupport(SqlType.UPDATE)
+                        && !isMultiValueColumn(entityInfo, columnInfo.getColumnName())) {
+                    if (!columnList.contains(columnInfo.getColumnName())) {
+                        columnList.add(columnInfo.getColumnName());
+                    }
                 }
             }
         }
         return columnList;
+    }
+
+    private boolean isMultiValueColumn(EntityInfo entityInfo, String columnName) {
+        for (MultiValueColumnInfo columnInfo : entityInfo.getMultiValue()) {
+            if (columnInfo.getColumnName().equals(columnName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 是否存在需要更新到主表的字段（多值字段只在子表保存）
+     */
+    public boolean hasUpdateColumns() {
+        init();
+        return !sets.isEmpty();
     }
 
     @Override
@@ -89,6 +128,9 @@ public class UpdateBeanBuilder extends SqlBuilder<UpdateBeanBuilder> {
             return cachedSql;
         }
         init();
+        if (sets.isEmpty()) {
+            throw new SqlBuilderException("更新失败，实体 " + beanClass.getName() + " 没有可更新的字段");
+        }
         StringBuilder sql = new StringBuilder(128);
         sql.append("update ").append(getTableName()).append(" set ")
                 .append(String.join(",", sets)).append(super.getSql());

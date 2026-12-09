@@ -12,9 +12,10 @@ import java.util.Optional;
 public class DeleteBuilder extends SqlBuilder<DeleteBuilder> {
 
     /**
-     * getSql() 结果缓存，保证多次调用幂等（逻辑删除分支会向 param 头部插入参数）
+     * getSql()/getParam() 共用一次初始化，保证参数顺序正确
      */
-    private String cachedSql;
+    private boolean inited = false;
+    private String sql;
 
     public DeleteBuilder(Class<?> beanClass) {
         super(beanClass);
@@ -25,27 +26,39 @@ public class DeleteBuilder extends SqlBuilder<DeleteBuilder> {
         return SqlType.DELETE;
     }
 
-    @Override
-    public String getSql() {
-        if (cachedSql != null) {
-            return cachedSql;
+    private void init() {
+        if (inited) {
+            return;
         }
+        inited = true;
         Optional<ColumnInfo> logicDelField = getLogicDelField();
+        String whereSql = super.getSql();
+        if (whereSql.isEmpty() && !isAllowFullTable()) {
+            throw new SqlBuilderException("删除操作必须指定 where 条件；如确需全表删除，请调用 allowFullTable(true)");
+        }
         if (logicDelField.isPresent()) {
             ColumnInfo columnInfo = logicDelField.get();
             Object deleteValue = columnInfo.getFillStrategy().getValue(SqlType.DELETE, FillStrategy.DEFAULT_NONE);
             // Use parameterized query to ensure cross-database compatibility (Oracle, SQL Server, etc.)
             param.add(0, deleteValue);
-            StringBuilder sql = new StringBuilder(128);
-            sql.append("update ")
-                    .append(getTableName())
-                    .append(" set ").append(columnInfo.getColumnName()).append(" = ?")
-                    .append(super.getSql());
-            cachedSql = sql.toString();
-            return cachedSql;
+            sql = "update " + getTableName()
+                    + " set " + columnInfo.getColumnName() + " = ?"
+                    + whereSql;
+        } else {
+            sql = "delete from " + getTableName() + whereSql;
         }
-        cachedSql = "delete from " + getTableName() + " " + super.getSql();
-        return cachedSql;
+    }
+
+    @Override
+    public String getSql() {
+        init();
+        return sql;
+    }
+
+    @Override
+    public java.util.List<Object> getParam() {
+        init();
+        return super.getParam();
     }
 
     private Optional<ColumnInfo> getLogicDelField() {

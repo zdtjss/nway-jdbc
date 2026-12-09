@@ -1,6 +1,8 @@
 package com.nway.spring.jdbc.sql.builder;
 
-public class SqlBuilderException extends RuntimeException {
+import com.nway.spring.jdbc.NwayJdbcException;
+
+public class SqlBuilderException extends NwayJdbcException {
 
 	private static final long serialVersionUID = -5134089331808637580L;
 

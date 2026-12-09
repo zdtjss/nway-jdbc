@@ -13,7 +13,7 @@
 
     <properties>
         <project.build.sourceEncoding>utf8</project.build.sourceEncoding>
-        <spring.version>5.3.13</spring.version>
+        <spring.version>5.3.39</spring.version>
     </properties>
     <licenses>
         <license>
@@ -94,21 +94,24 @@
                 </executions>
             </plugin>
             <plugin>
-                <!--  https://central.sonatype.org/publish/publish-maven/ -->
                 <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-gpg-plugin</artifactId>
-                <version>3.0.1</version>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>3.3.0</version>
                 <executions>
                     <execution>
-                        <id>sign-artifacts</id>
-                        <phase>verify</phase>
+                        <id>enforce-versions</id>
                         <goals>
-                            <goal>sign</goal>
+                            <goal>enforce</goal>
                         </goals>
                         <configuration>
-                            <!-- gpg \-\-list-signatures \-\-keyid-format 0xshort  打印的sig3行第一列去除x0 -->
-                            <keyname>FED0AADE</keyname>
-                            <passphraseServerId>FED0AADE</passphraseServerId>
+                            <rules>
+                                <requireMavenVersion>
+                                    <version>[3.6.0,)</version>
+                                </requireMavenVersion>
+                                <requireJavaVersion>
+                                    <version>[1.8,)</version>
+                                </requireJavaVersion>
+                            </rules>
                         </configuration>
                     </execution>
                 </executions>
@@ -128,7 +131,7 @@
                     <dependency>
                         <groupId>mysql</groupId>
                         <artifactId>mysql-connector-java</artifactId>
-                        <version>8.0.16</version>
+                        <version>8.0.33</version>
                     </dependency>
                     <dependency>
                         <groupId>com.itfsw</groupId>
@@ -144,6 +147,35 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <!--  https://central.sonatype.org/publish/publish-maven/ -->
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.0.1</version>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>sign</goal>
+                                </goals>
+                                <configuration>
+                                    <!-- gpg \-\-list-signatures \-\-keyid-format 0xshort  打印的sig3行第一列去除x0 -->
+                                    <keyname>FED0AADE</keyname>
+                                    <passphraseServerId>FED0AADE</passphraseServerId>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
     <dependencies>
         <dependency>
             <groupId>org.ow2.asm</groupId>
@@ -288,7 +320,13 @@
         <dependency>
             <groupId>mysql</groupId>
             <artifactId>mysql-connector-java</artifactId>
-            <version>8.0.28</version>
+            <version>8.0.33</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <version>2.2.224</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -300,7 +338,7 @@
         <dependency>
             <groupId>com.alibaba</groupId>
             <artifactId>fastjson</artifactId>
-            <version>1.2.80</version>
+            <version>1.2.83</version>
             <scope>test</scope>
         </dependency>
         <dependency>

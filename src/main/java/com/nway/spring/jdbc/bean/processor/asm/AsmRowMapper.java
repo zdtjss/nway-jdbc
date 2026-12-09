@@ -11,16 +11,13 @@ import org.objectweb.asm.MethodVisitor;
 import org.springframework.jdbc.core.DataClassRowMapper;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
-import java.util.Date;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import java.util.UUID;
-import java.util.stream.Collectors;
+import java.util.*;
 
 import static org.objectweb.asm.Opcodes.*;
 
@@ -89,7 +86,8 @@ public class AsmRowMapper<T> implements org.springframework.jdbc.core.RowMapper<
         MethodVisitor methodVisitor;
 
         // "com/nway/spring/jdbc/performance/entity/Monitor"
-        String beanClassName = type.getCanonicalName().replace('.', '/');
+        // 使用二进制名（保留内部类的 $），canonicalName 对内部类会替换为 .，导致类名错误
+        String beanClassName = type.getName().replace('.', '/');
         String randomName = UUID.randomUUID().toString().replace("-", "");
         String className = beanClassName + randomName + "Mapper";
 
@@ -127,8 +125,10 @@ public class AsmRowMapper<T> implements org.springframework.jdbc.core.RowMapper<
 
             int rowNum = 16;
             Label labelFirst = new Label();
-            Map<String, ColumnInfo> fieldMap = SqlBuilderUtils.getEntityInfo(type).getColumnMap();
-            Map<String, Field> columnMap = fieldMap.values().stream().collect(Collectors.toMap(ColumnInfo::getColumnName, ColumnInfo::getReadMethod));
+            Map<String, Field> columnMap = new HashMap<>();
+            for (ColumnInfo columnInfo : SqlBuilderUtils.getEntityInfo(type).getColumnMap().values()) {
+                columnMap.put(columnInfo.getColumnName().toLowerCase(Locale.ROOT), columnInfo.getField());
+            }
 
             for (Map.Entry<String, Field> column : columnMap.entrySet()) {
 
@@ -241,6 +241,85 @@ public class AsmRowMapper<T> implements org.springframework.jdbc.core.RowMapper<
         }
     }
 
+    /**
+     * 判断实体是否适合使用 ASM 映射。
+     * 字段类型无对应 ResultSet.getXxx、没有标准 setter（如 fluent setter、不可变对象）、
+     * 匿名/局部类等场景返回 false，由调用方回退到反射映射。
+     */
+    public static boolean isSupported(Class<?> beanClass, Map<String, Integer> columnIndexMap) {
+        if (beanClass.getCanonicalName() == null) {
+            return false;
+        }
+        try {
+            for (ColumnInfo columnInfo : SqlBuilderUtils.getEntityInfo(beanClass).getColumnMap().values()) {
+                String column = columnInfo.getColumnName().toLowerCase(Locale.ROOT);
+                if (!columnIndexMap.containsKey(column)) {
+                    continue;
+                }
+                Field field = columnInfo.getField();
+                if (!isSupportedType(field.getType())) {
+                    return false;
+                }
+                if (!hasSetter(beanClass, field)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static boolean isSupportedType(Class<?> type) {
+        if (type.isPrimitive()) {
+            return type != Character.TYPE && type != Void.TYPE;
+        }
+        if (Character.class.equals(type) || Void.class.equals(type)) {
+            return false;
+        }
+        if (type.isEnum()) {
+            return false;
+        }
+        if (type.isArray()) {
+            return byte[].class.equals(type);
+        }
+        if (Date.class.equals(type) || LocalDate.class.equals(type)
+                || LocalDateTime.class.equals(type) || LocalTime.class.equals(type)) {
+            return true;
+        }
+        if (Integer.class.equals(type) || Long.class.equals(type) || Short.class.equals(type)
+                || Byte.class.equals(type) || Float.class.equals(type) || Double.class.equals(type)
+                || Boolean.class.equals(type) || String.class.equals(type) || byte[].class.equals(type)) {
+            return true;
+        }
+        try {
+            ResultSet.class.getMethod("get" + type.getSimpleName(), int.class);
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    private static boolean hasSetter(Class<?> beanClass, Field field) {
+        String setter = getSetter(field);
+        Class<?> search = beanClass;
+        while (search != null && search != Object.class) {
+            for (Method method : search.getDeclaredMethods()) {
+                if (method.getName().equals(setter) && method.getParameterCount() == 1
+                        && method.getParameterTypes()[0] == field.getType()) {
+                    return true;
+                }
+            }
+            search = search.getSuperclass();
+        }
+        try {
+            beanClass.getMethod(setter, field.getType());
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
     private String getLocalGetter(Class<?> clazz) {
         if (Integer.TYPE.equals(clazz)) {
             return "getPrimitiveInteger";
@@ -306,7 +385,7 @@ public class AsmRowMapper<T> implements org.springframework.jdbc.core.RowMapper<
         return "L" + clazz.getName().replace('.', '/') + ";";
     }
 
-    private String getSetter(Field field) {
+    private static String getSetter(Field field) {
         String fieldName = field.getName();
         if (field.getType() == Boolean.TYPE && fieldName.startsWith("is")) {
             return "set" + fieldName.substring(2);
@@ -314,7 +393,7 @@ public class AsmRowMapper<T> implements org.springframework.jdbc.core.RowMapper<
         return "set" + upperFirst(field.getName());
     }
 
-    private String upperFirst(String name) {
+    private static String upperFirst(String name) {
         char[] chars = name.toCharArray();
         return Character.toUpperCase(chars[0]) + new String(chars, 1, chars.length - 1);
     }

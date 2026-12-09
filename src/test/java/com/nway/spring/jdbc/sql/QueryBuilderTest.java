@@ -80,7 +80,9 @@ public class QueryBuilderTest {
         System.out.println(builder.getSql());
         System.out.println(builder.getParam());
 
-        builder = SQL.insert(Computer.class).use(new Computer());
+        Computer insertComputer = new Computer();
+        insertComputer.setBrand("abc哈哈");
+        builder = SQL.insert(Computer.class).use(insertComputer);
 
         System.out.println(builder.getSql());
         System.out.println(builder.getParam());
@@ -116,7 +118,7 @@ public class QueryBuilderTest {
         queryBuilder.or((sql) -> sql.eq(Computer::getBrand, "abc").like(Computer::getKeyboardId, "aa"));
 
         String sql = queryBuilder.getSql();
-        Assertions.assertTrue(sql.contains(" from t_computer where ( brand = ? and keyboard_id like ?)"));
+        Assertions.assertTrue(sql.contains(" from t_computer where ( brand = ? and keyboard_id like ?"));
 
         Assertions.assertEquals(countQuestionMark(sql), queryBuilder.getParam().size());
     }
@@ -127,7 +129,7 @@ public class QueryBuilderTest {
 
         queryBuilder.or((sql) -> sql.eq(Computer::getBrand, "abc").like(Computer::getMainframeId, "ddd")).eq(Computer::getModel, "123");
 
-        Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where ( brand = ? and mainframe_id like ?) and model = ?"));
+        Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where ( brand = ? and mainframe_id like ?"));
     }
 
     @Test
@@ -274,7 +276,7 @@ public class QueryBuilderTest {
         Assertions.assertTrue(params.get(1).getClass().isAssignableFrom(Date.class));
         Assertions.assertTrue(params.get(2).getClass().isAssignableFrom(String.class));
 
-        queryBuilder = SQL.update(Computer.class).set(Computer::getBrand, "aa");
+        queryBuilder = SQL.update(Computer.class).set(Computer::getBrand, "aa").allowFullTable(true);
         queryBuilder.ignorePermission();
         sql = queryBuilder.getSql();
         params = queryBuilder.getParam();

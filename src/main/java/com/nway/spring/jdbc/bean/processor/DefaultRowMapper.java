@@ -1,6 +1,7 @@
 package com.nway.spring.jdbc.bean.processor;
 
 import com.nway.spring.jdbc.annotation.Column;
+import com.nway.spring.jdbc.annotation.enums.ColumnType;
 import com.nway.spring.jdbc.sql.builder.SqlBuilderException;
 import com.nway.spring.jdbc.util.ReflectionUtils;
 import org.apache.commons.logging.Log;
@@ -16,10 +17,12 @@ import org.springframework.util.StringUtils;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Modifier;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 
@@ -99,7 +102,7 @@ public class DefaultRowMapper<T> implements RowMapper<T> {
         this.columnIndexMap = Collections.unmodifiableMap(new HashMap<>(columnIndexMap));
         this.mappedFields = buildMappedFields(mappedClass);
         try {
-            this.mappedConstructor = mappedClass.getConstructor();
+            this.mappedConstructor = mappedClass.getDeclaredConstructor();
             this.mappedConstructor.setAccessible(true);
         } catch (NoSuchMethodException e) {
             throw new SqlBuilderException("No default constructor found for " + mappedClass.getName(), e);
@@ -112,6 +115,13 @@ public class DefaultRowMapper<T> implements RowMapper<T> {
     private Map<String, Field> buildMappedFields(Class<T> mappedClass) {
         Map<String, Field> fields = new HashMap<>();
         for (Field field : ReflectionUtils.getAllFields(mappedClass)) {
+            if (Modifier.isStatic(field.getModifiers())) {
+                continue;
+            }
+            Column column = field.getAnnotation(Column.class);
+            if (column != null && ColumnType.IGNORE.equals(column.type())) {
+                continue;
+            }
             field.setAccessible(true);
             fields.put(annotationName(field), field);
         }
@@ -148,7 +158,7 @@ public class DefaultRowMapper<T> implements RowMapper<T> {
         if (columnAnnotation != null) {
             String columnName = columnAnnotation.value().length() == 0 ? columnAnnotation.name() : columnAnnotation.value();
             if (!(columnName == null || columnName.length() == 0)) {
-                return columnName;
+                return columnName.toLowerCase(Locale.ROOT);
             }
         }
         return underscoreName(field.getName());
@@ -221,6 +231,10 @@ public class DefaultRowMapper<T> implements RowMapper<T> {
     }
 
     protected void setVal(Object mappedObject, Field field, Object value) throws IllegalAccessException {
+        if (value == null && field.getType().isPrimitive()) {
+            throw new DataRetrievalFailureException("字段 '" + field.getName() + "' 为 null，不能赋值给基本类型 "
+                    + field.getType().getName() + "，请将实体属性改为包装类型");
+        }
         field.set(mappedObject, value);
     }
 }

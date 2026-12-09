@@ -32,7 +32,7 @@ public class Page<T> {
     /**
      * 符合查询条件的记录总数 *
      */
-    private int total;
+    private long total;
     /**
      * 总页数 *
      */
@@ -56,7 +56,7 @@ public class Page<T> {
      * @param page       当前页数
      * @param pageSize   页面最大条数
      */
-    public Page(List<T> pageData, int totalCount, int page, int pageSize) {
+    public Page(List<T> pageData, long totalCount, int page, int pageSize) {
 
         this.pageData = pageData;
         this.total = totalCount;
@@ -67,8 +67,8 @@ public class Page<T> {
     }
 
     private void init() {
-        if (total > 0) {
-            pageCount = (total / pageSize);
+        if (total > 0 && pageSize > 0) {
+            pageCount = (int) (total / pageSize);
             if (total % pageSize > 0) {
                 pageCount++;
             }
@@ -91,12 +91,19 @@ public class Page<T> {
         this.pageSize = pageSize;
     }
 
-    public int getTotal() {
+    public long getTotal() {
         return total;
     }
 
-    public void setTotal(int total) {
+    public void setTotal(long total) {
         this.total = total;
+    }
+
+    /**
+     * 兼容旧文档中的命名，等价于 {@link #getTotal()}
+     */
+    public long getTotalCount() {
+        return total;
     }
 
     public int getPageCount() {

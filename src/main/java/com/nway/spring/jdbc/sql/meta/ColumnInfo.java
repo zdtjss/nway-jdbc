@@ -3,7 +3,6 @@ package com.nway.spring.jdbc.sql.meta;
 import com.nway.spring.jdbc.sql.fill.FillStrategy;
 import com.nway.spring.jdbc.sql.permission.PermissionStrategy;
 
-import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Field;
 
 public class ColumnInfo {
@@ -11,7 +10,10 @@ public class ColumnInfo {
     private String columnName;
     private FillStrategy fillStrategy;
     private PermissionStrategy permissionStrategy;
-    private Field readMethod;
+    /**
+     * 属性字段（原命名 readMethod 容易误解为方法）
+     */
+    private Field field;
 
     public String getColumnName() {
         return columnName;
@@ -37,11 +39,11 @@ public class ColumnInfo {
         this.permissionStrategy = permissionStrategy;
     }
 
-    public Field getReadMethod() {
-        return readMethod;
+    public Field getField() {
+        return field;
     }
 
-    public void setReadMethod(Field readMethod) {
-        this.readMethod = readMethod;
+    public void setField(Field field) {
+        this.field = field;
     }
 }
