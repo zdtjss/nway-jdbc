@@ -3,8 +3,10 @@ package com.nway.spring.jdbc.performance;
 import com.nway.spring.jdbc.performance.entity.Computer;
 import com.nway.spring.jdbc.performance.entity.Monitor;
 import com.nway.spring.jdbc.performance.repositories.SpringDataJpaPerformance;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
@@ -19,9 +21,11 @@ import java.util.concurrent.Executors;
 import java.util.stream.IntStream;
 
 /**
- * 单线程顺序执行时的性能测试
+ * 单线程顺序执行时的性能测试。
+ * <p>
+ * 默认跳过；使用 {@code mvn test -Dnway.performance=true -Dtest=OrderPerformanceTest} 运行。
  */
-@Disabled
+@EnabledIfSystemProperty(named = "nway.performance", matches = "true")
 @Service
 @SpringJUnitConfig(locations = {"/spring.xml"})
 public class OrderPerformanceTest {
@@ -69,6 +73,7 @@ public class OrderPerformanceTest {
     public void testGetMonitor() {
 
         List<Monitor> monitorList = nwayPerformance.listMonitor();
+        Assertions.assertFalse(monitorList.isEmpty(), "性能测试依赖 data-h2.sql 中的种子数据");
 
         for (Monitor monitor : monitorList) {
 
@@ -127,6 +132,7 @@ public class OrderPerformanceTest {
     public void testGetComputer() {
 
         final int id = nwayLambdaPerformance.listComputer().get(0).getId();
+        Assertions.assertTrue(id > 0, "性能测试依赖 data-h2.sql 中的种子数据");
 
         for (int i = 0; i < 10; i++) {
 
@@ -220,9 +226,9 @@ public class OrderPerformanceTest {
     public void listMonitorVsTest() {
 
         IntStream.range(0, 30).forEach(e -> {
-            nwayLambdaPerformance.listComputer();
-            myBatisPerformance.listComputer();
-            myBatisPlusPerformance.listComputer();
+            nwayLambdaPerformance.listMonitor();
+            myBatisPerformance.listMonitor();
+            myBatisPlusPerformance.listMonitor();
         });
         System.out.println();
 
@@ -252,6 +258,7 @@ public class OrderPerformanceTest {
         System.out.println("myBatisGe = " + (System.currentTimeMillis() - begin));
     }
 
+    @Disabled("性能测试数据由 data-h2.sql 初始化")
     @Test
     public void initDB() throws InterruptedException {
 

@@ -18,7 +18,7 @@ public class PerformanceMonitor {
 
         Object retVal = pjp.proceed();
 
-        log.info("{}\t{}", System.currentTimeMillis() - begin, pjp.getSignature().toShortString());
+        log.debug("{}\t{}", System.currentTimeMillis() - begin, pjp.getSignature().toShortString());
 
         return retVal;
     }

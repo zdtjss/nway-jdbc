@@ -27,8 +27,6 @@ import org.springframework.transaction.annotation.EnableTransactionManagement;
 
 import javax.sql.DataSource;
 import java.sql.SQLSyntaxErrorException;
-import java.time.LocalDate;
-import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
@@ -50,15 +48,7 @@ public class QueryBuilderTest {
         @Bean("dataSource")
         public DataSource dataSource() {
 
-            Resource resource = new ClassPathResource("datasource.xml");
-
-            DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
-
-            XmlBeanDefinitionReader xmlBeanReader = new XmlBeanDefinitionReader(beanFactory);
-
-            xmlBeanReader.loadBeanDefinitions(resource);
-
-            return beanFactory.getBean(DataSource.class);
+            return com.nway.spring.jdbc.H2TestDataSource.create();
         }
 
         @Bean
@@ -74,24 +64,25 @@ public class QueryBuilderTest {
 
         Computer computer = new Computer();
         computer.setBrand("abc哈哈");
+        computer.setModel("m1");
 
-        ISqlBuilder builder = SQL.query(Computer.class).withColumn(Computer::getBrand).like(computer::getBrand).notLike(computer::getModel);
+        QueryBuilder queryBuilder = SQL.query(Computer.class)
+                .withColumn(Computer::getBrand)
+                .like(computer::getBrand)
+                .notLike(computer::getModel);
+        queryBuilder.ignorePermission();
 
-        System.out.println(builder.getSql());
-        System.out.println(builder.getParam());
+        Assertions.assertEquals(
+                "select brand from t_computer where brand like ? escape '/' and model not like ? escape '/'",
+                queryBuilder.getSql());
+        Assertions.assertEquals(Arrays.asList("%abc哈哈%", "%m1%"), queryBuilder.getParam());
 
-        Computer insertComputer = new Computer();
-        insertComputer.setBrand("abc哈哈");
-        builder = SQL.insert(Computer.class).use(insertComputer);
+        Pure pure = new Pure();
+        pure.setString("abc");
+        ISqlBuilder insertBuilder = SQL.insert(Pure.class).use(pure);
 
-        System.out.println(builder.getSql());
-        System.out.println(builder.getParam());
-    }
-
-    @Test
-    public void duration() {
-        LocalDate begin = LocalDate.of(2020, 10, 11);
-        System.out.println(ChronoUnit.DAYS.between(begin, LocalDate.now()));
+        Assertions.assertEquals("insert into t_nway (string) values (?)", insertBuilder.getSql());
+        Assertions.assertEquals(Collections.singletonList("abc"), insertBuilder.getParam());
     }
 
     @Test
@@ -99,6 +90,7 @@ public class QueryBuilderTest {
         QueryBuilder queryBuilder = SQL.query(Computer.class);
         queryBuilder.withColumn("max(id)");
         Assertions.assertTrue(queryBuilder.getSql().contains("select max(id) from t_computer where "));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -109,6 +101,7 @@ public class QueryBuilderTest {
         condition.setValue(Collections.emptyList());
         queryBuilder.appendCondition(condition);
         Assertions.assertTrue(queryBuilder.getSql().contains(" production_date >= now() "));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -130,6 +123,7 @@ public class QueryBuilderTest {
         queryBuilder.or((sql) -> sql.eq(Computer::getBrand, "abc").like(Computer::getMainframeId, "ddd")).eq(Computer::getModel, "123");
 
         Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where ( brand = ? and mainframe_id like ?"));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -139,6 +133,7 @@ public class QueryBuilderTest {
         queryBuilder.eq(Computer::getId, 11).or((sql) -> sql.eq(Computer::getBrand, "abc")).eq(Computer::getModel, "aa");
 
         Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where id = ? or ( brand = ?) and model = ?"));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -148,6 +143,7 @@ public class QueryBuilderTest {
         queryBuilder.or((sql) -> sql.eq(Computer::getBrand, "abc")).or().eq(Computer::getModel, "aa");
 
         Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where ( brand = ?) or model = ?"));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -157,6 +153,7 @@ public class QueryBuilderTest {
         queryBuilder.or((sql) -> sql.eq(Computer::getBrand, "abc")).or((sql) -> sql.eq(Computer::getModel, "aa"));
 
         Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where ( brand = ?) or ( model = ?)"));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -164,6 +161,7 @@ public class QueryBuilderTest {
         QueryBuilder queryBuilder = SQL.query(Computer.class);
         queryBuilder.eq(Computer::getId, 123).or().eq(Computer::getBrand, "abc").eq(Computer::getModel, "aa");
         Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where id = ? or brand = ? and model = ?"));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -173,6 +171,7 @@ public class QueryBuilderTest {
         queryBuilder.and((sql) -> sql.eq(Computer::getBrand, "abc"));
 
         Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where ( brand = ?)"));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -182,6 +181,7 @@ public class QueryBuilderTest {
         queryBuilder.and((sql) -> sql.eq(Computer::getBrand, "abc")).like(Computer::getKeyboardId, "dd");
 
         Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where ( brand = ?) and keyboard_id like ?"));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -191,6 +191,7 @@ public class QueryBuilderTest {
         queryBuilder.eq(Computer::getId, 11).and((sql) -> sql.eq(Computer::getBrand, "abc")).eq(Computer::getModel, "aa");
 
         Assertions.assertTrue(queryBuilder.getSql().contains(" from t_computer where id = ? and ( brand = ?) and model = ?"));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -205,6 +206,7 @@ public class QueryBuilderTest {
         Assertions.assertTrue(where.contains(" " + SqlBuilderUtils.getColumn(Computer.class, Computer::getModel) + " "));
         Assertions.assertTrue(where.contains(" " + SqlBuilderUtils.getColumn(Computer.class, Computer::getBrand) + " "));
         Assertions.assertTrue(where.contains(" " + SqlBuilderUtils.getColumn(Computer.class, Computer::getId) + " "));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -226,6 +228,7 @@ public class QueryBuilderTest {
         Assertions.assertTrue(where.contains(" " + SqlBuilderUtils.getColumn(Computer.class, Computer::getId) + " "));
         Assertions.assertFalse(where.contains(" " + SqlBuilderUtils.getColumn(Computer.class, Computer::getMainframeId) + " "));
         Assertions.assertTrue(where.contains(" " + SqlBuilderUtils.getColumn(Computer.class, Computer::getMouseId) + " "));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -240,6 +243,7 @@ public class QueryBuilderTest {
         Assertions.assertFalse(where.contains(" " + SqlBuilderUtils.getColumn(Computer.class, Computer::getModel) + " "));
         Assertions.assertTrue(where.contains(" " + SqlBuilderUtils.getColumn(Computer.class, Computer::getBrand) + " "));
         Assertions.assertTrue(where.contains(" " + SqlBuilderUtils.getColumn(Computer.class, Computer::getId) + " "));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -251,8 +255,8 @@ public class QueryBuilderTest {
 
         Assertions.assertTrue(where.contains("( production_date <> ? or keyboard_id <> ? )"));
         Assertions.assertEquals(2, params.size());
-        Assertions.assertTrue(params.get(0).getClass().isAssignableFrom(Date.class));
-        Assertions.assertTrue(params.get(1).getClass().isAssignableFrom(String.class));
+        Assertions.assertTrue(Date.class.isAssignableFrom(params.get(0).getClass()));
+        Assertions.assertTrue(String.class.isAssignableFrom(params.get(1).getClass()));
 
         queryBuilder = SQL.query(Computer.class);
         queryBuilder.ignorePermission();
@@ -273,8 +277,8 @@ public class QueryBuilderTest {
 
         Assertions.assertTrue(where.contains("( production_date <> ? or keyboard_id <> ? )"));
         Assertions.assertEquals(3, params.size());
-        Assertions.assertTrue(params.get(1).getClass().isAssignableFrom(Date.class));
-        Assertions.assertTrue(params.get(2).getClass().isAssignableFrom(String.class));
+        Assertions.assertTrue(Date.class.isAssignableFrom(params.get(1).getClass()));
+        Assertions.assertTrue(String.class.isAssignableFrom(params.get(2).getClass()));
 
         queryBuilder = SQL.update(Computer.class).set(Computer::getBrand, "aa").allowFullTable(true);
         queryBuilder.ignorePermission();
@@ -293,6 +297,7 @@ public class QueryBuilderTest {
         String selectColumn = sql.substring(0, sql.indexOf(" from "));
         String excludeColumn = SqlBuilderUtils.getColumn(Computer::getMainframeId);
         Assertions.assertFalse(selectColumn.contains(excludeColumn));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -310,6 +315,7 @@ public class QueryBuilderTest {
         selectColumn = sql.substring(0, sql.indexOf(" from "));
         Assertions.assertFalse(selectColumn.contains(mvColumn));
         Assertions.assertTrue(queryBuilder.getMultiValColumn().size() == 1 && queryBuilder.getMultiValColumn().contains(mvColumn));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -324,6 +330,7 @@ public class QueryBuilderTest {
         String groupColumn = SqlBuilderUtils.getColumn(Computer::getBrand);
 
         Assertions.assertTrue(groupExp.contains(groupColumn));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -337,6 +344,7 @@ public class QueryBuilderTest {
         String havingExp = sql.substring(havingByIdx);
 
         Assertions.assertEquals(havingExp, " having brand = ? and mainframe_id <> ?");
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -351,6 +359,7 @@ public class QueryBuilderTest {
         String orderColumn = SqlBuilderUtils.getColumn(Computer::getBrand);
 
         Assertions.assertTrue(orderExp.contains(orderColumn));
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -364,90 +373,161 @@ public class QueryBuilderTest {
         String orderExp = sql.substring(orderByIdx);
 
         Assertions.assertEquals(orderExp, " order by brand,model asc");
+        assertPlaceholderCount(queryBuilder);
     }
 
 
     @Test
-    public void sqlTest() {
+    public void comparisonAndRangeOperatorsProduceExpectedSql() {
 
         ExampleEntity exampleEntity = new ExampleEntity();
+        exampleEntity.setId(1L);
+        exampleEntity.setString("str");
 
-        exampleEntity.setString("strcolumn");
-
-        QueryBuilder builder = SQL.query(ExampleEntity.class);
-
-        builder.distinct()
-                .eq(ExampleEntity::getId, 1)
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .eq(ExampleEntity::getId, 1L)
                 .eq(exampleEntity::getId)
-                .eq("pk_id", exampleEntity.getId())
+                .eq("pk_id", 2L)
                 .ne(ExampleEntity::getString, "ne")
                 .ne(exampleEntity::getString)
                 .ne("string", "str")
-                .ge(ExampleEntity::getId, 11)
+                .ge(ExampleEntity::getId, 11L)
                 .ge(exampleEntity::getId)
-                .ge("pk_id", exampleEntity.getId())
-                .gt(ExampleEntity::getId, 11)
+                .ge("pk_id", 12L)
+                .gt(ExampleEntity::getId, 11L)
                 .gt(exampleEntity::getId)
-                .gt("pk_id", exampleEntity.getId())
-                .lt(ExampleEntity::getId, 11)
+                .gt("pk_id", 12L)
+                .lt(ExampleEntity::getId, 11L)
                 .lt(exampleEntity::getId)
-                .lt("pk_id", exampleEntity.getId())
-                .le(ExampleEntity::getId, 11)
+                .lt("pk_id", 12L)
+                .le(ExampleEntity::getId, 11L)
                 .le(exampleEntity::getId)
-                .le("pk_id", exampleEntity.getId())
+                .le("pk_id", 12L)
                 .isNull(ExampleEntity::getString)
                 .isNull(exampleEntity::getString)
                 .isNull("pk_id")
                 .isNotNull(ExampleEntity::getString)
                 .isNotNull(exampleEntity::getString)
-                .isNull("pk_id")
-                .between(ExampleEntity::getString, exampleEntity::getPpLong, exampleEntity::getPpDouble)
-                .between(ExampleEntity::getPpDouble, exampleEntity.getPpDouble(), exampleEntity.getPpDouble())
-                .between("p_double", 1, 2)
-                .between("p_double", exampleEntity::getPpDouble, exampleEntity::getPpDouble)
-                .notBetween(ExampleEntity::getPpDouble, exampleEntity::getPpLong, exampleEntity::getPpLong)
-                .notBetween(ExampleEntity::getPpDouble, exampleEntity.getPpDouble(), exampleEntity.getPpDouble())
-                .notBetween("p_double", 1, 2)
-                .notBetween("p_double", exampleEntity::getPpDouble, exampleEntity::getPpDouble)
-                .like(exampleEntity::getString)
-                .like("string", exampleEntity.getString())
-                .like(ExampleEntity::getString, exampleEntity::getString)
-                .like(ExampleEntity::getString, exampleEntity.getString())
-                .notLike(exampleEntity::getString)
-                .notLike("string", exampleEntity.getString())
-                .notLike(ExampleEntity::getString, exampleEntity::getString)
-                .notLike(ExampleEntity::getString, exampleEntity.getString())
+                .isNotNull("string")
+                .between(ExampleEntity::getId, 1L, 2L)
+                .between(exampleEntity::getId, () -> 3L, () -> 4L)
+                .between("pk_id", 5L, 6L)
+                .notBetween(ExampleEntity::getId, 7L, 8L)
+                .notBetween("pk_id", 9L, 10L);
+        builder.ignorePermission();
+
+        String sql = builder.getSql();
+        String where = sql.substring(sql.indexOf(" where "));
+
+        Assertions.assertEquals(" where pk_id = ? and pk_id = ? and pk_id = ?"
+                + " and string <> ? and string <> ? and string <> ?"
+                + " and pk_id >= ? and pk_id >= ? and pk_id >= ?"
+                + " and pk_id > ? and pk_id > ? and pk_id > ?"
+                + " and pk_id < ? and pk_id < ? and pk_id < ?"
+                + " and pk_id <= ? and pk_id <= ? and pk_id <= ?"
+                + " and string is null and string is null and pk_id is null"
+                + " and string is not null and string is not null and string is not null"
+                + " and pk_id between ? and ? and pk_id between ? and ? and pk_id between ? and ?"
+                + " and pk_id not between ? and ? and pk_id not between ? and ?", where);
+        Assertions.assertEquals(28, builder.getParam().size());
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void betweenDegradesWhenOnlyOneBoundIsPresent() {
+
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .between(ExampleEntity::getId, null, 10L)
+                .notBetween(ExampleEntity::getId, 10L, null)
+                .between(ExampleEntity::getId, (Object) null, (Object) null);
+        builder.ignorePermission();
+
+        String sql = builder.getSql();
+        String where = sql.substring(sql.indexOf(" where "));
+
+        Assertions.assertEquals(" where pk_id <= ? and pk_id < ?", where);
+        Assertions.assertEquals(Arrays.asList(10L, 10L), builder.getParam());
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void likeAndInOperatorsProduceExpectedSql() {
+
+        ExampleEntity exampleEntity = new ExampleEntity();
+        exampleEntity.setString("str_column");
+
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .like(ExampleEntity::getString, "a%b")
+                .notLike("string", "c_d")
                 .likeLeft(exampleEntity::getString)
-                .likeLeft("string", exampleEntity.getString())
-                .likeLeft(ExampleEntity::getString, exampleEntity::getString)
-                .likeLeft(ExampleEntity::getString, exampleEntity.getString())
                 .likeRight(exampleEntity::getString)
-                .likeRight("string", exampleEntity.getString())
-                .likeRight(ExampleEntity::getString, exampleEntity::getString)
-                .likeRight(ExampleEntity::getString, exampleEntity.getString())
-                .in(ExampleEntity::getString, Collections.singletonList("aa"))
-                .in("string", Collections.singletonList("aa"))
-                .notIn(ExampleEntity::getString, Collections.singletonList("aa"))
-                .notIn("string", Collections.singletonList("aa"))
-                .or()
-                .eq(exampleEntity::getId)
-                .or(e -> e.eq(exampleEntity::getId).ne(exampleEntity::getId))
-                .and(e -> e.eq(ExampleEntity::getId, 1))
-//                .groupBy(ExampleEntity::getUtilDate)
-//                .having(e -> e.eq(ExampleEntity::getString, 100))
-//				.orderBy(ExampleEntity::getString, ExampleEntity::getPpDouble)
-//				.appendOrderBy("string", "p_double")
-                .orderByDesc(ExampleEntity::getString, ExampleEntity::getPpDouble)
-                .andOrderByDesc("string", "p_double")
-                .andOrderByAsc(ExampleEntity::getString)
-                .andOrderByDesc(ExampleEntity::getPpDouble);
+                .notLike(ExampleEntity::getString, exampleEntity::getString)
+                .like(ExampleEntity::getString, exampleEntity::getString)
+                .in(ExampleEntity::getString, Arrays.asList("a", "b"))
+                .notIn("string", Collections.singletonList("c"));
+        builder.ignorePermission();
 
-        ExampleEntity first = sqlExecutor.queryFirst(builder);
-        Assertions.assertNull(first);
+        String sql = builder.getSql();
+        String where = sql.substring(sql.indexOf(" where "));
 
-        QueryBuilder builder2 = SQL.query(ExampleEntity.class).orderByDesc(ExampleEntity::getUtilDate);
-        first = sqlExecutor.queryFirst(builder2);
-        Assertions.assertNotNull(first);
+        Assertions.assertEquals(" where string like ? escape '/' and string not like ? escape '/'"
+                + " and string like ? escape '/' and string like ? escape '/'"
+                + " and string not like ? escape '/' and string like ? escape '/'"
+                + " and string in (?,?) and string not in (?)", where);
+        Assertions.assertEquals(Arrays.asList("%a/%b%", "%c/_d%", "%str/_column", "str/_column%",
+                "%str/_column%", "%str/_column%", "a", "b", "c"), builder.getParam());
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void likeEscapeCanBeDisabled() {
+
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .likeEscape(false)
+                .like(ExampleEntity::getString, "a%b")
+                .notLike(ExampleEntity::getString, "c_d");
+        builder.ignorePermission();
+
+        String sql = builder.getSql();
+        String where = sql.substring(sql.indexOf(" where "));
+
+        Assertions.assertEquals(" where string like ? and string not like ?", where);
+        Assertions.assertEquals(Arrays.asList("%a%b%", "%c_d%"), builder.getParam());
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void distinctAndOrderByProduceExpectedSql() {
+
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .distinct()
+                .withColumn(ExampleEntity::getId)
+                .orderByDesc(ExampleEntity::getId)
+                .andOrderByDesc("pk_id")
+                .andOrderByAsc("string");
+        builder.ignorePermission();
+
+        Assertions.assertEquals("select  distinct pk_id from t_nway order by pk_id desc,pk_id desc,string asc",
+                builder.getSql());
+        Assertions.assertEquals(0, builder.getParam().size());
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void nestedOrAndConditionsProduceExpectedSql() {
+
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .eq(ExampleEntity::getId, 1L)
+                .or(e -> e.eq(ExampleEntity::getId, 2L).ne(ExampleEntity::getId, 3L))
+                .and(e -> e.eq(ExampleEntity::getId, 4L));
+        builder.ignorePermission();
+
+        String sql = builder.getSql();
+        String where = sql.substring(sql.indexOf(" where "));
+
+        Assertions.assertEquals(" where pk_id = ? or ( pk_id = ? and pk_id <> ?) and ( pk_id = ?)", where);
+        Assertions.assertEquals(Arrays.asList(1L, 2L, 3L, 4L), builder.getParam());
+        assertPlaceholderCount(builder);
     }
 
     @Test
@@ -463,6 +543,7 @@ public class QueryBuilderTest {
                 .having(e -> e.eq(exampleEntity::getString).isNotNull(exampleEntity::getUtilDate));
         ExampleEntity first = sqlExecutor.queryFirst(builder);
         Assertions.assertNull(first);
+        assertPlaceholderCount(builder);
     }
 
     @Test
@@ -473,7 +554,8 @@ public class QueryBuilderTest {
                 .isNotNull(Pure::getString);
 
         List<Pure> list = sqlExecutor.queryList(queryBuilder);
-        Assertions.assertEquals(list.size(), 0);
+        Assertions.assertEquals(0, list.size());
+        assertPlaceholderCount(queryBuilder);
     }
 
     @Test
@@ -485,8 +567,9 @@ public class QueryBuilderTest {
 
         try {
             sqlExecutor.queryList(queryBuilder);
+            Assertions.fail("查询不存在的表应抛出 BadSqlGrammarException");
         } catch (BadSqlGrammarException e) {
-            Assertions.assertTrue(e.getMessage().contains("t_nway_abc' doesn't exist"));
+            Assertions.assertTrue(e.getMessage().toLowerCase().contains("t_nway_abc"));
         }
     }
 
@@ -509,5 +592,10 @@ public class QueryBuilderTest {
             }
         }
         return count;
+    }
+
+    private void assertPlaceholderCount(ISqlBuilder builder) {
+        Assertions.assertEquals(countQuestionMark(builder.getSql()), builder.getParam().size(),
+                "SQL 占位符数量应与参数数量一致");
     }
 }

@@ -59,7 +59,6 @@ public class ExampleEntity {
 	private Double wwDouble;
 	@com.nway.spring.jdbc.annotation.Column(fillStrategy = StringIdStrategy.class)
 	private String string;
-//	@com.nway.spring.jdbc.annotation.Column(permissionStrategy = TestPermissionStrategy.class)
 	private Date utilDate;
 	private java.sql.Date sqlDate;
 	@com.nway.spring.jdbc.annotation.Column(name = "c_timestamp")

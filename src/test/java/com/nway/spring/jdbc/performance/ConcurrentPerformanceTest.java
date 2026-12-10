@@ -6,8 +6,8 @@ import com.nway.spring.jdbc.performance.entity.Computer;
 import com.nway.spring.jdbc.performance.entity.Monitor;
 import com.nway.spring.jdbc.performance.repositories.SpringDataJpaPerformance;
 import lombok.extern.slf4j.Slf4j;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
@@ -22,9 +22,11 @@ import java.util.concurrent.Executors;
 import java.util.stream.IntStream;
 
 /**
- * 多线程并发模式下的性能测试
+ * 多线程并发模式下的性能测试。
+ * <p>
+ * 默认跳过；使用 {@code mvn test -Dnway.performance=true -Dtest=ConcurrentPerformanceTest} 运行。
  */
-@Disabled
+@EnabledIfSystemProperty(named = "nway.performance", matches = "true")
 @Slf4j
 @Service
 @SpringJUnitConfig(locations = {"/spring.xml"})
@@ -159,7 +161,7 @@ public class ConcurrentPerformanceTest {
     public void testListMonitor() throws InterruptedException {
 
         int times = 30;
-        int threadn = 50;
+        int threadn = 16;
 
         ExecutorService executorService = Executors.newFixedThreadPool(threadn);
 
@@ -265,8 +267,8 @@ public class ConcurrentPerformanceTest {
     @Test
     public void testGetComputer() throws InterruptedException {
 
-        int times = 100;
-        int nThread = 100;
+        int times = 50;
+        int nThread = 16;
         final int id = nwayLambdaPerformance.listComputer().get(0).getId();
 
         ExecutorService executorService = Executors.newFixedThreadPool(nThread);
@@ -352,8 +354,8 @@ public class ConcurrentPerformanceTest {
     @Test
     public void testListComputer() throws InterruptedException {
 
-        int times = 1500;
-        int nThread = 1500;
+        int times = 100;
+        int nThread = 16;
 
         ExecutorService executorService = Executors.newFixedThreadPool(nThread);
 
@@ -458,8 +460,8 @@ public class ConcurrentPerformanceTest {
     @Test
     public void testLambda() throws InterruptedException {
 
-        int times = 150;
-        int nThread = 150;
+        int times = 100;
+        int nThread = 16;
 
         ExecutorService executorService = Executors.newFixedThreadPool(nThread);
 

@@ -16,6 +16,7 @@ public interface Performance {
 	 *            对象ID
 	 * @return 
 	 */
+	@Query("select c from Computer c where c.id = ?1")
 	public Computer getComputerById(int id);
 	
 	/**
@@ -32,6 +33,7 @@ public interface Performance {
 	 * @param id 对象ID
 	 * @return
 	 */
+	@Query("select m from Monitor m where m.id = ?1")
 	public Monitor getMonitorById(int id);
 
 	/**

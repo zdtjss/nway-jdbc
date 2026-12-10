@@ -1,23 +1,23 @@
 package com.nway.spring.jdbc.sql;
 
+import com.nway.spring.jdbc.H2TestDataSource;
 import com.nway.spring.jdbc.SqlExecutor;
 import com.nway.spring.jdbc.annotation.Column;
 import com.nway.spring.jdbc.annotation.Table;
 import com.nway.spring.jdbc.annotation.enums.ColumnType;
 import com.nway.spring.jdbc.sql.fill.FillStrategy;
+import com.nway.spring.jdbc.sql.fill.LocalDateTimeNow;
+import com.nway.spring.jdbc.sql.fill.LocalDateTimeNowOnInsert;
+import com.nway.spring.jdbc.sql.fill.NumberIdStrategy;
 import com.nway.spring.jdbc.sql.fill.StringIdStrategy;
 import com.nway.spring.jdbc.sql.fill.UuidStrategy;
+import com.nway.spring.jdbc.sql.permission.WhereCondition;
 import lombok.Data;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.support.DefaultListableBeanFactory;
-import org.springframework.beans.factory.xml.XmlBeanDefinitionReader;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.DependsOn;
-import org.springframework.core.io.ClassPathResource;
-import org.springframework.core.io.Resource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.annotation.Rollback;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
@@ -26,6 +26,7 @@ import org.springframework.transaction.annotation.EnableTransactionManagement;
 import org.springframework.transaction.annotation.Transactional;
 
 import javax.sql.DataSource;
+import java.time.LocalDateTime;
 
 
 @Rollback
@@ -40,31 +41,18 @@ public class FillStrategyTest {
     @EnableTransactionManagement
     static class Config {
 
-        @Autowired
-        private DataSource dataSource;
-
         @Bean("dataSource")
         public DataSource dataSource() {
-
-            Resource resource = new ClassPathResource("datasource.xml");
-
-            DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
-
-            XmlBeanDefinitionReader xmlBeanReader = new XmlBeanDefinitionReader(beanFactory);
-
-            xmlBeanReader.loadBeanDefinitions(resource);
-
-            return beanFactory.getBean(DataSource.class);
+            return H2TestDataSource.create();
         }
 
         @Bean
-        public PlatformTransactionManager txManager() {
+        public PlatformTransactionManager txManager(DataSource dataSource) {
             return new DataSourceTransactionManager(dataSource);
         }
 
         @Bean
-        @DependsOn("dataSource")
-        public SqlExecutor sqlExecutor() {
+        public SqlExecutor sqlExecutor(DataSource dataSource) {
             return new SqlExecutor(dataSource);
         }
 
@@ -90,32 +78,42 @@ public class FillStrategyTest {
         Assertions.assertNotNull(value);
 
         value = stringIdStrategy.getValue(SqlType.INSERT, "abc");
-        Assertions.assertEquals(value, "abc");
+        Assertions.assertEquals("abc", value);
     }
 
 
     @Test
-    public void test() {
+    public void fillStrategiesApplyOnInsertSelectUpdateAndLogicDelete() {
 
         FillStrategyPojo pojo = new FillStrategyPojo();
 
-        int effect = sqlExecutor.insert(pojo);
-        Assertions.assertEquals(effect, 1);
+        Assertions.assertEquals(1, sqlExecutor.insert(pojo));
+        Assertions.assertNotNull(pojo.getId(), "插入时应生成主键");
+        Assertions.assertNotNull(pojo.getWwInt(), "插入时应填充 w_int");
 
-        FillStrategyPojo strategyPojo = sqlExecutor.queryById(pojo.getId(), FillStrategyPojo.class);
-        Assertions.assertEquals(strategyPojo.getWwInt(), pojo.getWwInt() + 10);
+        Integer insertedValue = pojo.getWwInt();
 
-        sqlExecutor.updateById(strategyPojo);
-        Assertions.assertEquals(strategyPojo.getWwInt(), pojo.getWwInt() + 10 + 1);
+        FillStrategyPojo queried = sqlExecutor.queryById(pojo.getId(), FillStrategyPojo.class);
+        Assertions.assertNotNull(queried);
+        Assertions.assertEquals(insertedValue + 10, queried.getWwInt(), "查询后应叠加 SELECT 填充值");
 
-        FillStrategyPojo strategyPojo2 = sqlExecutor.queryById(pojo.getId(), FillStrategyPojo.class);
-        Assertions.assertEquals(strategyPojo2.getWwInt(), pojo.getWwInt() + 10);
+        Integer beforeUpdate = queried.getWwInt();
+        Assertions.assertEquals(1, sqlExecutor.updateById(queried), "更新应命中 1 行");
+        Assertions.assertEquals(beforeUpdate + 1, queried.getWwInt(), "UPDATE 填充值应回写到实体");
+        Integer dbAfterUpdate = sqlExecutor.getJdbcTemplate().queryForObject(
+                "select w_int from t_nway where pk_id = ?", Integer.class, pojo.getId());
+        Assertions.assertEquals(queried.getWwInt(), dbAfterUpdate, "数据库中的值应与更新后的实体一致");
+
+        FillStrategyPojo afterUpdate = sqlExecutor.queryById(pojo.getId(), FillStrategyPojo.class);
+        Assertions.assertEquals(dbAfterUpdate + 10, afterUpdate.getWwInt());
+
+        Assertions.assertEquals(1, sqlExecutor.deleteById(pojo.getId(), FillStrategyPojo.class), "逻辑删除应命中 1 行");
+        Assertions.assertNull(sqlExecutor.queryById(pojo.getId(), FillStrategyPojo.class));
 
         FillStrategyPojo first = sqlExecutor.queryFirst(SQL.query(FillStrategyPojo.class));
-
-        sqlExecutor.deleteById(first.getId(), FillStrategyPojo.class);
-        FillStrategyPojo strategyPojo3 = sqlExecutor.queryById(first.getId(), FillStrategyPojo.class);
-        Assertions.assertNull(strategyPojo3);
+        Assertions.assertNotNull(first, "种子数据中应存在可删除的记录");
+        Assertions.assertEquals(1, sqlExecutor.deleteById(first.getId(), FillStrategyPojo.class));
+        Assertions.assertNull(sqlExecutor.queryById(first.getId(), FillStrategyPojo.class));
     }
 
 
@@ -123,8 +121,8 @@ public class FillStrategyTest {
     @Table("t_nway")
     public static class FillStrategyPojo {
 
-        @Column(name = "pk_id", type = ColumnType.ID, fillStrategy = TestFillStrategy.class)
-        private Integer id;
+        @Column(name = "pk_id", type = ColumnType.ID, fillStrategy = NumberIdStrategy.class)
+        private Long id;
 
         @Column(name = "w_int", fillStrategy = TestFillStrategy.class)
         private Integer wwInt;
@@ -137,6 +135,79 @@ public class FillStrategyTest {
     public void uuidTest() {
         UuidStrategy uuidStrategy = new UuidStrategy();
         String value = (String) uuidStrategy.getValue(SqlType.INSERT, FillStrategy.DEFAULT_NONE);
+        Assertions.assertNotNull(value);
+        Assertions.assertEquals(32, value.length());
         Assertions.assertFalse(value.contains("-"));
+    }
+
+    @Test
+    public void localDateTimeNowFillsInsertAndAlwaysOverwritesOnUpdate() {
+
+        LocalDateTimeNow strategy = new LocalDateTimeNow();
+
+        Assertions.assertTrue(strategy.isSupport(SqlType.INSERT));
+        Assertions.assertTrue(strategy.isSupport(SqlType.UPDATE));
+        Assertions.assertFalse(strategy.isSupport(SqlType.SELECT));
+        Assertions.assertFalse(strategy.isSupport(SqlType.DELETE));
+
+        Assertions.assertNotNull(strategy.getValue(SqlType.INSERT, null));
+        Assertions.assertNotNull(strategy.getValue(SqlType.INSERT, FillStrategy.DEFAULT_NONE));
+
+        LocalDateTime existing = LocalDateTime.of(2020, 1, 1, 0, 0);
+        Assertions.assertEquals(existing, strategy.getValue(SqlType.INSERT, existing));
+
+        LocalDateTime updated = (LocalDateTime) strategy.getValue(SqlType.UPDATE, existing);
+        Assertions.assertNotNull(updated);
+        Assertions.assertTrue(updated.isAfter(existing));
+    }
+
+    @Test
+    public void localDateTimeNowOnInsertOnlyFillsInsert() {
+
+        LocalDateTimeNowOnInsert strategy = new LocalDateTimeNowOnInsert();
+
+        Assertions.assertTrue(strategy.isSupport(SqlType.INSERT));
+        Assertions.assertFalse(strategy.isSupport(SqlType.UPDATE));
+        Assertions.assertFalse(strategy.isSupport(SqlType.SELECT));
+
+        Assertions.assertNotNull(strategy.getValue(SqlType.INSERT, null));
+        LocalDateTime existing = LocalDateTime.of(2020, 1, 1, 0, 0);
+        Assertions.assertEquals(existing, strategy.getValue(SqlType.INSERT, existing));
+    }
+
+    @Test
+    public void logicFieldIntStrategyUsesZeroForNormalAndOneForDelete() {
+
+        LogicFieldIntStrategy strategy = new LogicFieldIntStrategy();
+
+        Assertions.assertTrue(strategy.isSupport(SqlType.INSERT));
+        Assertions.assertTrue(strategy.isSupport(SqlType.UPDATE));
+        Assertions.assertTrue(strategy.isSupport(SqlType.DELETE));
+        Assertions.assertFalse(strategy.isSupport(SqlType.SELECT));
+
+        Assertions.assertEquals(0, strategy.getValue(SqlType.INSERT, null));
+        Assertions.assertEquals(0, strategy.getValue(SqlType.UPDATE, FillStrategy.DEFAULT_NONE));
+        Assertions.assertEquals(1, strategy.getValue(SqlType.DELETE, null));
+        Assertions.assertEquals(5, strategy.getValue(SqlType.UPDATE, 5));
+
+        WhereCondition condition = strategy.getSqlSegment(SqlType.SELECT, "del_flag");
+        Assertions.assertEquals("del_flag = ? ", condition.getExpr());
+        Assertions.assertEquals(0, condition.getValue());
+    }
+
+    @Test
+    public void numberIdStrategyOnlyFillsInsertWhenIdMissing() {
+
+        NumberIdStrategy strategy = new NumberIdStrategy();
+
+        Assertions.assertTrue(strategy.isSupport(SqlType.INSERT));
+        Assertions.assertFalse(strategy.isSupport(SqlType.UPDATE));
+        Assertions.assertFalse(strategy.isSupport(SqlType.SELECT));
+        Assertions.assertFalse(strategy.isSupport(SqlType.DELETE));
+
+        Object generated = strategy.getValue(SqlType.INSERT, null);
+        Assertions.assertTrue(generated instanceof Long);
+        Assertions.assertTrue((Long) generated > 0);
+        Assertions.assertEquals(123L, strategy.getValue(SqlType.INSERT, 123L));
     }
 }
