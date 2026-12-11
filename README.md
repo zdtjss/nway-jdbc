@@ -1,7 +1,5 @@
 # Nway JDBC
 
-**单表 CRUD，不必再写 Mapper XML。**
-
 Nway JDBC 是一个面向 Spring 项目的轻量单表持久层工具：给实体加上注解，就能获得类型安全的 Lambda 条件、分页、自动填充、数据权限、逻辑删除和单字段多值能力；无需继承类、实现接口或编写 Mapper XML，也不用改造现有工程。SQL 始终透明可控，在仓库自带的基准测试中，单表查询性能不输 MyBatis，明显高于 MyBatis-Plus。
 
 [![Maven Central](https://img.shields.io/maven-central/v/com.github.zdtjss/nway-jdbc?label=Maven%20Central)](https://search.maven.org/artifact/com.github.zdtjss/nway-jdbc)
