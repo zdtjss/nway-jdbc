@@ -2,21 +2,21 @@
 
 **单表 CRUD，不必再写 Mapper XML。**
 
-Nway JDBC 是一个基于 Spring JdbcTemplate 的单表操作工具：无需继承类、实现接口或编写 Mapper XML，配置数据源即可获得类型安全的 Lambda 条件、分页、自动填充、数据权限、逻辑删除和单字段多值能力。在仓库自带的基准测试中，单表查询性能不输 MyBatis，明显高于 MyBatis-Plus。
+Nway JDBC 是一个面向 Spring 项目的轻量单表持久层工具：给实体加上注解，就能获得类型安全的 Lambda 条件、分页、自动填充、数据权限、逻辑删除和单字段多值能力；无需继承类、实现接口或编写 Mapper XML，也不用改造现有工程。SQL 始终透明可控，在仓库自带的基准测试中，单表查询性能不输 MyBatis，明显高于 MyBatis-Plus。
 
 [![Maven Central](https://img.shields.io/maven-central/v/com.github.zdtjss/nway-jdbc?label=Maven%20Central)](https://search.maven.org/artifact/com.github.zdtjss/nway-jdbc)
 [![Java](https://img.shields.io/badge/Java-8%2B-orange)](https://github.com/zdtjss/nway-jdbc)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-> 维护状态：项目自 2014 年演进至今，当前发布版本 1.7.6。已进入稳定维护阶段，不追求高频发版，更新以问题修复和兼容性改进为主；欢迎通过 Issue 反馈。
+> 项目自 2014 年持续演进，当前版本 1.7.6，处于稳定维护阶段。更新以问题修复与兼容性改进为主，欢迎通过 Issue 反馈问题或需求。
 
-## 30 秒了解
+## 快速了解
 
 | 你关心的问题 | 答案 |
 | --- | --- |
-| 这是什么？ | 基于 Spring JdbcTemplate 的单表 CRUD 增强工具，不是完整 ORM。 |
-| 解决什么痛点？ | 少写 Mapper XML、硬编码字段名、重复的判空 `if`、重复的创建人/时间填充、数据权限、逻辑删除和多值子表读写代码。 |
-| 为什么值得用？ | 零侵入、Lambda 类型安全、单表能力完整、性能可复现；随时可以退回原生 JdbcTemplate，或与 MyBatis 共存。 |
+| 这是什么？ | 面向单表 CRUD 的轻量持久层工具，不是完整 ORM。 |
+| 解决什么痛点？ | Mapper XML、硬编码字段名、重复的判空 `if`、创建人/时间填充、数据权限、逻辑删除、多值子表读写——这些样板代码都可以省掉。 |
+| 为什么值得用？ | 零侵入、Lambda 类型安全、单表能力完整、性能可复现；能与现有 MyBatis 或手写 SQL 自然共存。 |
 | 怎么快速开始？ | 加依赖 → 配置 `SqlExecutor` → 给实体加注解 → 调用 API，见 [快速开始](#快速开始)。 |
 
 ## 核心特性
@@ -27,33 +27,29 @@ Nway JDBC 是一个基于 Spring JdbcTemplate 的单表操作工具：无需继�
 - **自动填充与数据权限**：通过策略自动填充主键、时间、创建人/修改人等；查询、修改、删除自动附加权限条件。
 - **逻辑删除与单字段多值**：配置策略后逻辑删除开箱即用；多选字典、标签等一个字段对应多个值的场景，自动读写子表。
 - **分页与性能**：内置 Oracle、MySQL、MariaDB、H2 分页；元数据与 SQL 类型缓存，单表查询性能不输 MyBatis。
-- **安全防呆**：内置更新/删除构造器默认禁止无 `where` 操作，`like` 自动转义通配符，`IN` 超 1000 项自动拆分，SQL 参数默认不打印。
+- **默认更安全**：更新、删除默认要求带条件，`like` 自动转义通配符，`IN` 超 1000 项自动拆分；日志默认只记录参数个数，不打印具体参数值。
 
-## 适合谁，不适合谁
-
-| 适合 | 不适合 |
-| --- | --- |
-| 后台管理、配置中心、字典、订单等以单表 CRUD 为主的 Spring 项目 | 以复杂多表关联、报表 SQL 为核心的项目 |
-| 想保留 SQL 可控性，又不想写大量 Mapper/XML 的团队 | 需要 JPA 实体关系、懒加载、级联、脏检查等完整 ORM 能力的项目 |
-| 需要动态条件、分页、数据权限、逻辑删除、多值字典的统一实现 | 需要分库分表、分布式事务、复合主键的项目 |
-| 希望从 JdbcTemplate 平滑增强，或与 MyBatis 共存的项目 | 需要自动生成 DDL、数据库版本迁移的项目 |
-
-## 典型场景
+## 这些场景，它特别顺手
 
 | 场景 | 用到的能力 |
 | --- | --- |
-| 后台管理列表 | Lambda 条件、可选判空、分页、排序、`queryListMap` |
+| 后台管理、配置中心、字典、订单等单表 CRUD | Lambda 条件、可选判空、分页、排序、`queryListMap` |
 | 多租户/部门数据范围 | `PermissionStrategy` |
 | 逻辑删除 | `LogicFieldStrategy` / `LogicFieldIntStrategy` |
 | 多选字典/标签 | `MULTI_VALUE` 子表、`withMVColumn`、`mvIn` |
 | 批量导入/更新 | `batchInsert`、`batchUpdateById`、`BatchUpdateBuilder` |
-| 与 MyBatis 共存 | 工具类按需使用，复杂 SQL 交给 MyBatis 或 JdbcTemplate |
+| 已有 MyBatis，想按模块渐进使用 | 工具类按需引入，复杂 SQL 继续交给 MyBatis 或手写 SQL |
+| 关注单表性能 | 元数据与 SQL 类型缓存、列字符串预构建，性能可复现 |
 
 以上场景均有对应 API，部分场景已在仓库测试中覆盖。
+
+如果项目以复杂多表关联、报表 SQL 为核心，或需要 JPA 那样的实体关系、懒加载与脏检查，Nway JDBC 不会是最优解——但它不挡路，这些模块继续用 MyBatis、JPA 或手写 SQL 即可。详细边界见[适用边界](#适用边界与已知约束)。
 
 **目录**：[快速开始](#快速开始) · [选型对比](#与同类方案的区别) · [核心用法](#核心用法) · [质量保障](#质量保障) · [性能](#性能) · [适用边界](#适用边界与已知约束) · [FAQ](#faq) · [贡献指南](#贡献指南)
 
 ## 快速开始
+
+几行配置就能跑通第一个 CRUD：加依赖、注册 `SqlExecutor`、给实体加注解，然后开始调用。
 
 > 示例代码省略 import，请按 IDE 提示导入 `com.nway.spring.jdbc` 下的类及 Spring 相关类。
 
@@ -62,13 +58,13 @@ Nway JDBC 是一个基于 Spring JdbcTemplate 的单表操作工具：无需继�
 | 依赖 | 要求 |
 | --- | --- |
 | JDK | 8+（支持 8/11/17/21，编译目标 Java 8） |
-| Spring | 基于 Spring JDBC 5.3.x 编译与测试；Spring Boot 2.4+（Spring 5.3）可直接使用，更早的 Spring 5.x 请自行验证 |
+| Spring | 基于 Spring JDBC 5.3.39 编译与测试，更早的 Spring 5.x 请自行验证 |
 | 数据库 | 任意提供 JDBC 驱动的数据库；内置分页支持 Oracle、MySQL、MariaDB、H2 |
 | ASM | 可选，仅使用 `AsmBeanProcessor` 时需要 |
 
-> `spring-jdbc` 与 `spring-tx` 在本项目中是 `provided` 依赖，不会被传递引入。Spring Boot 项目引入 `spring-boot-starter-jdbc` 即可；传统 Spring 项目需自行引入 `spring-jdbc`、`spring-tx`。
+> `spring-jdbc` 与 `spring-tx` 在本项目中是 `provided` 依赖，不会被传递引入，使用方需自行引入 `spring-jdbc`、`spring-tx`。
 >
-> 本项目以 Spring 5.3.x 编译和测试。Spring Boot 3 / Spring Framework 6 尚未在本仓库测试中验证，建议先在测试环境确认。
+> 本项目以 Spring Framework 5.3.39 编译和测试；Spring Framework 6 尚未在本仓库测试中验证，建议先在测试环境确认。
 
 ### 1. 添加依赖
 
@@ -90,7 +86,7 @@ implementation 'com.github.zdtjss:nway-jdbc:1.7.6'
 
 ### 2. 配置 SqlExecutor
 
-Spring Boot / Java 配置：
+Java 配置：
 
 ```java
 @Configuration
@@ -111,7 +107,7 @@ public class NwayJdbcConfig {
 </bean>
 ```
 
-> 本项目不提供独立的 Spring Boot Starter；注册 `SqlExecutor` Bean 即可。
+> 注册 `SqlExecutor` Bean 即可。
 
 如果不是交给 Spring 管理，需要手动初始化：
 
@@ -197,11 +193,11 @@ public class UserService {
 
 ## 与同类方案的区别
 
-Nway JDBC 不是另一个 MyBatis，也不是完整 ORM。它的定位是：**把 Spring JdbcTemplate 之上的单表重复代码收敛到一个工具类里**。
+Nway JDBC 不是另一个 MyBatis，也不是完整 ORM。它的定位很朴素：**把单表 CRUD 里反复出现的模板代码，收敛成一套简单、可控的 API**。
 
-- **与 MyBatis / MyBatis-Plus**：MyBatis 擅长复杂多表 SQL 和存量 Mapper 体系；MyBatis-Plus 在其上提供 BaseMapper、Lambda Wrapper、自动填充、逻辑删除等能力。Nway JDBC 不引入 Mapper 接口/XML，直接基于 JdbcTemplate，额外内置单字段多值子表读写和按字段配置的数据权限策略。两者可以在同一项目中共存。
+- **与 MyBatis / MyBatis-Plus**：MyBatis 擅长复杂多表 SQL 和存量 Mapper 体系；MyBatis-Plus 在其上提供 BaseMapper、Lambda Wrapper、自动填充、逻辑删除等能力。Nway JDBC 不需要 Mapper 接口/XML，额外内置单字段多值子表读写和按字段配置的数据权限策略。两者可以在同一项目中共存，按模块选择即可。
 - **与 Spring Data JPA / Hibernate**：JPA 提供实体关系、懒加载、级联、脏检查等完整 ORM 语义；Nway JDBC 不管理实体生命周期，不映射关联对象，SQL 行为更直接、可控，适合单表高吞吐 CRUD。
-- **与原生 JdbcTemplate**：JdbcTemplate 只提供 SQL 执行和行映射；Nway JDBC 在其上补齐条件构造、分页、填充、权限、逻辑删除、多值子表等单表能力，同时保留 `getJdbcTemplate()` 和替换 `BeanProcessor` 的扩展点。
+- **与手写 SQL**：手写需要自己拼条件、写分页、处理行映射；Nway JDBC 把这些单表能力开箱即用，同时保留直接执行原生 SQL 的口子，以及替换 `BeanProcessor` 的扩展点。
 
 **一句话选型**
 
@@ -212,6 +208,8 @@ Nway JDBC 不是另一个 MyBatis，也不是完整 ORM。它的定位是：**�
 | 需要完整 ORM、实体关系、持久化上下文 | Spring Data JPA / Hibernate |
 
 ## 核心用法
+
+这一节按“定义实体 → 增删改查 → 条件查询 → 进阶能力”的顺序展开，用到哪节看哪节即可。
 
 ### 实体映射
 
@@ -230,7 +228,7 @@ Nway JDBC 不是另一个 MyBatis，也不是完整 ORM。它的定位是：**�
 - `IGNORE`：不参与数据库读写。
 - `MULTI_VALUE`：单字段多值，数据保存在独立子表。
 
-注意：
+几个约定：
 
 - `@Column` 标注在字段上，不是 getter 上。
 - Nway 的 `@Table`、`@Column` 与 JPA 注解同名，请导入 `com.nway.spring.jdbc.annotation.Table` 和 `com.nway.spring.jdbc.annotation.Column`；如需同时使用 JPA 注解，请使用全限定名或避免同名导入。
@@ -298,7 +296,7 @@ DeleteBuilder delete = SQL.delete(User.class).eq(User::getStatus, 0);
 sqlExecutor.delete(delete);
 ```
 
-- `UpdateBuilder.increase(...)` 固定执行 `column = column + 1`；其他步长请使用原生 SQL 或 `JdbcTemplate.update`。
+- `UpdateBuilder.increase(...)` 固定执行 `column = column + 1`；其他步长请使用原生 SQL。
 - 新增、更新、删除构造器统一通过 `sqlExecutor.update(builder)` 执行；`DeleteBuilder` 也可以调用 `sqlExecutor.delete(builder)`。
 - `SQL.insert` / `SQL.update` / `SQL.delete` 构造器只执行主表 SQL，不会自动读写多值子表；需要多值字段自动保存时使用对象方法，或 `sqlExecutor.batchUpdate(BatchUpdateBuilder)`。
 
@@ -408,9 +406,9 @@ SQL.query(User.class)
 
 > `ignoreInvalidDeep(true)` 会自动开启 `ignoreInvalid`。嵌套的 `and(...)` / `or(...)` 会继承外层的判空设置。
 >
-> 安全提示：自动判空会“省略条件”，只应在“传值为空时本来就不该作为条件”的场景开启。租户、权限、数据范围等安全条件不要依赖自动判空，否则可能扩大数据范围。
+> 使用建议：自动判空会“省略条件”，适合“传值为空时本来就不该作为条件”的查询参数；租户、权限、数据范围等安全条件建议显式传值，不要依赖自动判空。
 >
-> 注意：默认未开启判空时，`like` / `likeLeft` / `likeRight` 传入 `null` 会按字符串 `"null"` 拼接通配符（如 `%null%`），`eq` 会生成 `column = NULL` 条件，`between` 会保留 null 参数。请在调用前判断，或开启 `ignoreInvalid` / `ignoreInvalidDeep`。
+> 默认未开启判空时，`like` / `likeLeft` / `likeRight` 传入 `null` 会按字符串 `"null"` 拼接通配符（如 `%null%`），`eq` 会生成 `column = NULL` 条件，`between` 会保留 null 参数。这类场景建议在调用前判空，或按需开启 `ignoreInvalid` / `ignoreInvalidDeep`。
 
 #### 括号与 or
 
@@ -470,7 +468,7 @@ QueryBuilder builder = SQL.query(User.class).eq(User::getStatus, 1);
 builder.ignorePermission();
 ```
 
-`QueryBuilder`、`UpdateBuilder`、`DeleteBuilder` 支持 `ignorePermission()`；`BatchUpdateBuilder` 与 `batchUpdateById` 不支持，需要自行处理。该操作会绕过数据范围限制，请谨慎使用。
+`QueryBuilder`、`UpdateBuilder`、`DeleteBuilder` 支持 `ignorePermission()`；`BatchUpdateBuilder` 与 `batchUpdateById` 不支持，需要自行处理。该操作会绕过数据范围限制，请确认业务上确实需要再使用。
 
 > `queryById` 没有直接的 `ignorePermission()` 参数；需要绕过时可构造 `QueryBuilder` 并调用 `ignorePermission()`，再用 `queryOne` 查询。
 
@@ -612,7 +610,7 @@ private Long deptId;
 
 - 配置后，查询、更新、删除会自动附加权限条件，`queryById` 也不例外；`insert` 不附加权限条件。
 - `PermissionStrategy.getSqlSegment` 返回 `null` 表示不追加条件。
-- `ignorePermission()` 可跳过某次查询/更新/删除的权限条件，请谨慎使用。
+- `ignorePermission()` 可跳过某次查询/更新/删除的权限条件，请确认业务上确实需要再使用。
 - 权限条件在 SQL 构建阶段追加，不受 `ignoreInvalid` 影响；如无必要不要调用 `ignorePermission()`。
 
 ### 逻辑删除
@@ -634,8 +632,8 @@ private Integer delFlag;
 - 新增时自动填充未删除标记（Boolean 为 `false`，整数为 `0`）。
 - `delete` / `deleteById` / `batchDeleteById` 自动转为更新删除标记。
 - 查询、更新、删除自动附加“未删除”条件。
-- 每个实体建议只配置一个逻辑删除字段；配置后 `delete` 一律转为逻辑删除，物理删除请使用原生 `JdbcTemplate` 或移除该策略。
-- 即使调用 `ignorePermission()`，`delete` 仍会重写为逻辑删除；但查询、更新、删除中的“未删除”条件也会被跳过，可能操作到已删除数据，请谨慎使用。
+- 每个实体建议只配置一个逻辑删除字段；配置后 `delete` 一律转为逻辑删除，确需物理删除时可执行原生 SQL，或移除该策略。
+- 即使调用 `ignorePermission()`，`delete` 仍会重写为逻辑删除；但查询、更新、删除中的“未删除”条件也会被跳过，逻辑删除场景建议不要使用 `ignorePermission()`。
 
 自定义逻辑删除字段可继承 `LogicFieldStrategy` 并覆盖 `getValue` / `getSqlSegment`；`DeleteBuilder` 通过 `instanceof LogicFieldStrategy` 识别逻辑删除字段。
 
@@ -698,7 +696,7 @@ QueryBuilder byPower = SQL.query(User.class)
 
 ### 事务
 
-`SqlExecutor` 不主动开启事务，行为与 `JdbcTemplate` 一致：加入调用方已有事务。多值字段的保存涉及主表和子表，建议用 Spring 事务包裹：
+`SqlExecutor` 不主动开启事务，而是加入调用方已有的事务。多值字段的保存涉及主表和子表，建议用 Spring 事务包裹：
 
 ```java
 @Transactional
@@ -713,7 +711,7 @@ public void saveUser(User user) {
 
 | 扩展点 | 用法 |
 | --- | --- |
-| `JdbcTemplate` | 继承并覆盖相关方法，`sqlExecutor.setJdbcTemplate(...)` |
+| 底层执行器 | 继承并覆盖 `JdbcTemplate` 相关方法，`setJdbcTemplate(...)` |
 | 行映射 | 实现 `BeanProcessor`，`setBeanProcessor(...)`；内置 `DefaultBeanProcessor` 与 `AsmBeanProcessor` |
 | 分页 | 实现 `PaginationSupport`，`setPaginationSupport(...)` |
 | 填充/权限 | 实现 `FillStrategy` / `PermissionStrategy`，在 `@Column` 上配置 |
@@ -734,16 +732,20 @@ public void saveUser(User user) {
 sqlExecutor.setBeanProcessor(new AsmBeanProcessor());
 ```
 
-ASM 理论上更快，但作者自测差距不明显；默认反射实现已足够，ASM 适合作为可选优化。遇到不支持的字段类型或 setter 时，`AsmBeanProcessor` 会自动回退到反射映射。
+ASM 理论上更快，但作者自测差距不明显；默认的反射实现已足够，ASM 适合作为可选优化。遇到不支持的字段类型或 setter 时，`AsmBeanProcessor` 会自动回退到反射映射。
 
 ## 质量保障
 
-- `SqlExecutorTest` / `QueryBuilderTest`：CRUD、条件构造、分页、多值字段等主流程。
-- `SqlExecutorBoundaryTest`：基于 H2 内存库的边界回归，覆盖大小写列标签、分页 count、空主键、全表操作保护、多值字段、`like` 转义、尾部 `or()` 等场景。
-- `SqlExecutorAsmTest`：ASM 行映射。
-- `FillStrategyTest`：字符串主键、UUID 与自定义填充策略。
+单表场景的正确性靠自动化测试兜底，仓库内的测试覆盖了以下方面：
 
-以上测试均位于仓库的 `src/test` 下；`SqlExecutorBoundaryTest` 基于 H2 内存库，可直接运行，完整测试默认需要本地 MySQL（见[贡献指南](#贡献指南)）。
+- `SqlExecutorTest` / `QueryBuilderTest`：CRUD、条件构造、分页、多值字段、ASM 行映射等主流程。
+- `SqlBuilderUtilsTest`：Lambda 列解析、多值字段元数据与表名校验。
+- `PaginationSupportTest`：MySQL / Oracle 分页 SQL 与非法分页参数。
+- `IdWorkerTest`：雪花 ID 唯一性、并发生成、时钟回拨与辅助方法。
+- `FillStrategyTest`：字符串主键、UUID、时间填充、逻辑删除与自定义填充策略。
+
+以上测试均位于仓库的 `src/test` 下，默认使用 H2 内存库，无需外部数据库。
+`mvn verify` 会执行 JaCoCo 覆盖率门禁（指令 75%、分支 65%、行 78%），CI 配置见 `.github/workflows/ci.yml`。
 
 ## 性能
 
@@ -761,8 +763,11 @@ ASM 理论上更快，但作者自测差距不明显；默认反射实现已足�
 
 - `OrderPerformanceTest`：单线程顺序执行。
 - `ConcurrentPerformanceTest`：多线程并发。
-- 测试代码位于 `src/test/java/com/nway/spring/jdbc/performance`，覆盖 Nway JDBC、Spring JDBC、MyBatis、MyBatis-Plus、Hibernate、JPA 等实现。
-- 性能测试默认标记为 `@Disabled`，需要本地数据库与测试数据，按需启用。
+- `NwaySelectBenchmark`：JMH 基准，覆盖按 ID 查询、列表、分页、多值字段回填与 JdbcTemplate 基线。
+- 测试代码位于 `src/test/java/com/nway/spring/jdbc/performance`，覆盖 Nway JDBC、JdbcTemplate 原生用法、MyBatis、MyBatis-Plus、Hibernate、JPA 等实现。
+- 性能测试默认跳过，使用 H2 种子数据；通过 `-Dnway.performance=true` 按需启用，例如：
+  `mvn test -Dnway.performance=true -Dtest=OrderPerformanceTest`。
+- JMH 基准通过 `mvn test -Dnway.jmh=true -Dtest=NwayBenchmarkRunnerTest` 运行，结果输出到 `target/jmh-result.text`。
 
 在作者使用 vs-java 项目 + JMeter 的测试中（实际结果随环境变化）：
 
@@ -776,9 +781,11 @@ ASM 理论上更快，但作者自测差距不明显；默认反射实现已足�
 | ![分页响应时间](rsp-page.png) | ![列表响应时间](rsp-list.png) |
 | ![分页 TPS](tps-page.png) | ![列表 TPS](tps-list.png) |
 
-> 性能数据来自作者环境下的基准测试，不代表所有硬件、数据库和业务 SQL 的表现。建议在你的数据库和数据结构上复现后再做选型决策。
+> 性能数据来自作者环境下的基准测试，不代表所有硬件、数据库和业务 SQL 的表现。可以在你的数据库和数据结构上复现后再做选型决策。
 
 ## 适用边界与已知约束
+
+每个工具都有边界，提前说明比事后踩坑更省事：
 
 | 边界 | 说明 |
 | --- | --- |
@@ -789,7 +796,7 @@ ASM 理论上更快，但作者自测差距不明显；默认反射实现已足�
 | 分页 | 内置 Oracle、MySQL、MariaDB、H2；其他数据库需实现 `PaginationSupport`。`queryFirst`、`queryOne`、`exist` 也依赖分页支持。 |
 | 事务 | `SqlExecutor` 不主动开启事务，加入调用方 Spring 事务；多值字段写操作建议加事务。 |
 | ORM 能力 | 不提供实体关系、懒加载、级联、脏检查、一级缓存、分布式事务、分库分表、DDL 生成、内置乐观锁。 |
-| 逻辑删除 | 每个实体建议只配置一个逻辑删除字段；配置后 `delete` 一律转为更新，物理删除需使用原生 JdbcTemplate。 |
+| 逻辑删除 | 每个实体建议只配置一个逻辑删除字段；配置后 `delete` 一律转为更新，物理删除需执行原生 SQL。 |
 | 策略实例 | `FillStrategy` / `PermissionStrategy` 通过无参构造实例化并缓存，不能直接依赖 Spring 注入。 |
 | 原始 SQL | `appendCondition` 直接拼接 SQL，包含用户输入时存在注入风险。 |
 
@@ -797,11 +804,11 @@ ASM 理论上更快，但作者自测差距不明显；默认反射实现已足�
 
 **Q：Nway JDBC 和 MyBatis-Plus 怎么选？**
 
-A：单表为主、使用 Spring JdbcTemplate 技术栈、想少写 Mapper/XML、需要内置多值子表或按字段配置数据权限时，选 Nway JDBC；复杂多表 SQL、存量 MyBatis 体系、需要 MyBatis-Plus 生态时，选 MyBatis-Plus。两者可以在同一项目中共存，按模块选择即可。
+A：单表为主、Spring 项目、想少写 Mapper/XML、需要内置多值子表或按字段配置数据权限时，选 Nway JDBC；复杂多表 SQL、存量 MyBatis 体系、需要 MyBatis-Plus 生态时，选 MyBatis-Plus。两者可以在同一项目中共存，按模块选择即可。
 
-**Q：必须使用 Spring Boot 吗？**
+**Q：必须使用 Spring 吗？**
 
-A：不必须。任何提供 `DataSource` 的 Spring JDBC 项目都可以使用，XML 与 Java 配置均可。非 Spring 管理时，手动调用 `sqlExecutor.afterPropertiesSet()` 完成初始化。
+A：不必须。Spring 项目注册 `SqlExecutor` Bean 即可，XML 与 Java 配置均可；非 Spring 管理时，手动调用 `sqlExecutor.afterPropertiesSet()` 完成初始化即可。
 
 **Q：支持哪些数据库？**
 
@@ -835,9 +842,9 @@ A：将 `com.nway.spring.jdbc` 的日志级别设为 `debug` 可打印 SQL；默
 
 A：`updateById` 为安全起见忽略 null 字段。需要显式置空时，使用 `UpdateBuilder.set(column, null)`（默认未开启判空）或原生 SQL。
 
-**Q：能和现有 JdbcTemplate / MyBatis 共存吗？**
+**Q：能和现有 MyBatis / 手写 SQL 共存吗？**
 
-A：可以。Nway JDBC 是工具类，不接管全局数据访问；可以与 `JdbcTemplate`、MyBatis 在同一项目中共存，按表或模块选择使用。
+A：可以。Nway JDBC 是工具类，不接管全局数据访问；可以与 MyBatis、JPA 或手写 SQL 在同一项目中共存，按表或模块选择使用。
 
 **Q：旧文档里的 `queryBean(builder)`、`queryForBean`、`batchUpdate().set()` 还能用吗？**
 
@@ -849,7 +856,7 @@ A：当前版本没有这些方法。单条查询请用 `queryOne(builder)` 或 
 
 **报告问题** 请尽量包含：
 
-- Nway JDBC 版本、JDK 版本、Spring/Spring Boot 版本；
+- Nway JDBC 版本、JDK 版本、Spring 版本；
 - 数据库类型与版本；
 - 最小可复现代码或 SQL、实体定义；
 - 期望结果与实际结果、异常堆栈（如有）。
@@ -857,17 +864,19 @@ A：当前版本没有这些方法。单条查询请用 `queryOne(builder)` 或 
 **本地构建与测试**
 
 ```bash
-# H2 边界测试，无需外部数据库
-mvn -Dtest=SqlExecutorBoundaryTest test
-
-# 完整测试：默认连接本地 MySQL 的 nway 库
+# 单元测试（H2 内存库，无需外部数据库）
 mvn test
 
-# 覆盖数据库连接
-mvn test -DDB_URL="jdbc:mysql://localhost:3306/nway?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false" -DDB_USERNAME=root -DDB_PASSWORD=your_password
+# 单元测试 + 覆盖率门禁
+mvn verify
+
+# 性能测试（默认跳过）
+mvn test -Dnway.performance=true -Dtest=OrderPerformanceTest
+mvn test -Dnway.performance=true -Dtest=ConcurrentPerformanceTest
 ```
 
-完整测试默认读取 `src/test/resources/datasource.xml` 中的 MySQL 配置，可用 `DB_URL`、`DB_USERNAME`、`DB_PASSWORD` 覆盖。
+测试默认使用 `src/test/resources/datasource.xml` 中的 H2 数据源，表结构与种子数据分别位于
+`schema-h2.sql`、`data-h2.sql`。
 
 **提交 PR**
 
