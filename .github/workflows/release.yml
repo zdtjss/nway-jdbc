@@ -71,6 +71,17 @@ jobs:
           fi
           echo "GPG_KEY_ID=$key_id" >> "$GITHUB_ENV"
 
+      - name: 上传公钥到 keyserver
+        # Central 校验签名时会去 keyserver 按指纹取公钥，缺了会报 Invalid signature
+        run: |
+          gpg --armor --export "$GPG_KEY_ID" > "$RUNNER_TEMP/gpg-public-key.asc"
+          curl -sS -o /dev/null -w "keys.openpgp.org: %{http_code}\n" \
+            -F "keytext=@$RUNNER_TEMP/gpg-public-key.asc;type=application/pgp-keys" \
+            https://keys.openpgp.org/upload/submit
+          curl -sS -o /dev/null -w "keyserver.ubuntu.com: %{http_code}\n" \
+            --data-urlencode "keytext@$RUNNER_TEMP/gpg-public-key.asc" \
+            https://keyserver.ubuntu.com/pks/add
+
       - name: 构建、测试与签名
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         env:
