@@ -1,0 +1,86 @@
+name: Release to Maven Central
+
+# 触发方式：
+#   1. 推送形如 v1.7.7 的 tag（tag 必须与 pom.xml 的 version 一致）
+#   2. 手动运行，可选 dry run（只构建 + 签名，不上传）
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只构建与签名，不上传 Maven Central'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 配置 JDK 与 Central 认证
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          cache: maven
+          # 生成 ~/.m2/settings.xml，server id 与 pom 的 publishingServerId 一致
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_TOKEN
+
+      - name: 校验 tag 与 pom 版本一致
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(mvn -B -ntp -q -Dstyle.color=never -DforceStdout help:evaluate -Dexpression=project.version)
+          case "$version" in
+            *-SNAPSHOT)
+              echo "::error::快照版本 $version 不能发布到 Maven Central"
+              exit 1
+              ;;
+          esac
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME 与 pom 版本 $version 不一致，请先修改 pom.xml 再打 tag"
+            exit 1
+          fi
+
+      - name: 导入 GPG 私钥
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::error::缺少 secrets.GPG_PRIVATE_KEY"
+            exit 1
+          fi
+          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+          key_id=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
+          if [ -z "$key_id" ]; then
+            echo "::error::GPG 私钥导入失败，未找到可用密钥"
+            exit 1
+          fi
+          echo "GPG_KEY_ID=$key_id" >> "$GITHUB_ENV"
+
+      - name: 构建、测试与签名
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: mvn -B -ntp -P release verify -Dgpg.keyname="$GPG_KEY_ID"
+
+      - name: 发布到 Maven Central
+        if: github.event_name == 'push' || inputs.dry_run == false
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+        run: mvn -B -ntp -P release deploy -Dgpg.keyname="$GPG_KEY_ID"

@@ -4,7 +4,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.github.zdtjss</groupId>
     <artifactId>nway-jdbc</artifactId>
-    <version>1.7.6</version>
+    <version>1.7.7</version>
     <packaging>jar</packaging>
     <name>nway-jdbc</name>
     <description>简单易用的单表操作工具</description>
@@ -201,13 +201,17 @@
     <profiles>
         <profile>
             <id>release</id>
+            <properties>
+                <!-- 签名密钥 ID，CI 会用实际导入的密钥覆盖：-Dgpg.keyname=xxx -->
+                <gpg.keyname>FED0AADE</gpg.keyname>
+            </properties>
             <build>
                 <plugins>
                     <plugin>
-                        <!--  https://central.sonatype.org/publish/publish-maven/ -->
+                        <!-- 签名口令由 MAVEN_GPG_PASSPHRASE 环境变量提供，不要写进 pom -->
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-gpg-plugin</artifactId>
-                        <version>3.0.1</version>
+                        <version>3.2.8</version>
                         <executions>
                             <execution>
                                 <id>sign-artifacts</id>
@@ -216,12 +220,22 @@
                                     <goal>sign</goal>
                                 </goals>
                                 <configuration>
-                                    <!-- gpg \-\-list-signatures \-\-keyid-format 0xshort  打印的sig3行第一列去除x0 -->
-                                    <keyname>FED0AADE</keyname>
-                                    <passphraseServerId>FED0AADE</passphraseServerId>
+                                    <keyname>${gpg.keyname}</keyname>
                                 </configuration>
                             </execution>
                         </executions>
+                    </plugin>
+                    <plugin>
+                        <!-- https://central.sonatype.org/publish/publish-portal-maven/ -->
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>0.12.0</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>central</publishingServerId>
+                            <autoPublish>true</autoPublish>
+                            <waitUntil>published</waitUntil>
+                        </configuration>
                     </plugin>
                 </plugins>
             </build>
@@ -430,14 +444,4 @@
             <layout>default</layout>
         </repository>
     </repositories>
-    <distributionManagement>
-        <snapshotRepository>
-            <id>ossrh</id>
-            <url>https://oss.sonatype.org/content/repositories/snapshots</url>
-        </snapshotRepository>
-        <repository>
-            <id>ossrh</id>
-            <url>https://oss.sonatype.org/service/local/staging/deploy/maven2/</url>
-        </repository>
-    </distributionManagement>
 </project>
