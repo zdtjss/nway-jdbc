@@ -8,6 +8,7 @@ import com.nway.spring.jdbc.annotation.enums.ColumnType;
 import com.nway.spring.jdbc.sql.fill.FillStrategy;
 import com.nway.spring.jdbc.sql.fill.LocalDateTimeNow;
 import com.nway.spring.jdbc.sql.fill.LocalDateTimeNowOnInsert;
+import com.nway.spring.jdbc.sql.fill.NoneFillStrategy;
 import com.nway.spring.jdbc.sql.fill.NumberIdStrategy;
 import com.nway.spring.jdbc.sql.fill.StringIdStrategy;
 import com.nway.spring.jdbc.sql.fill.UuidStrategy;
@@ -209,5 +210,61 @@ public class FillStrategyTest {
         Assertions.assertTrue(generated instanceof Long);
         Assertions.assertTrue((Long) generated > 0);
         Assertions.assertEquals(123L, strategy.getValue(SqlType.INSERT, 123L));
+    }
+
+    @Test
+    public void uuidStrategyOnlyFillsInsertAndKeepsExistingValue() {
+
+        UuidStrategy strategy = new UuidStrategy();
+        Assertions.assertTrue(strategy.isSupport(SqlType.INSERT));
+        Assertions.assertFalse(strategy.isSupport(SqlType.UPDATE));
+        Assertions.assertFalse(strategy.isSupport(SqlType.SELECT));
+        Assertions.assertFalse(strategy.isSupport(SqlType.DELETE));
+
+        Assertions.assertEquals("keep-me", strategy.getValue(SqlType.INSERT, "keep-me"));
+        String generated = (String) strategy.getValue(SqlType.INSERT, "");
+        Assertions.assertNotNull(generated);
+        Assertions.assertEquals(32, generated.length());
+        Assertions.assertFalse(generated.contains("-"));
+        Assertions.assertNotNull(strategy.getValue(SqlType.INSERT, null));
+    }
+
+    @Test
+    public void logicFieldStrategyBooleanValuesAndCondition() {
+
+        LogicFieldStrategy strategy = new LogicFieldStrategy();
+        Assertions.assertTrue(strategy.isSupport(SqlType.INSERT));
+        Assertions.assertTrue(strategy.isSupport(SqlType.UPDATE));
+        Assertions.assertTrue(strategy.isSupport(SqlType.DELETE));
+        Assertions.assertFalse(strategy.isSupport(SqlType.SELECT));
+
+        Assertions.assertEquals(Boolean.FALSE, strategy.getValue(SqlType.INSERT, null));
+        Assertions.assertEquals(Boolean.FALSE, strategy.getValue(SqlType.UPDATE, FillStrategy.DEFAULT_NONE));
+        Assertions.assertEquals(Boolean.TRUE, strategy.getValue(SqlType.DELETE, null));
+        Assertions.assertEquals(Boolean.TRUE, strategy.getValue(SqlType.DELETE, FillStrategy.DEFAULT_NONE));
+        Assertions.assertEquals(Boolean.TRUE, strategy.getValue(SqlType.UPDATE, Boolean.TRUE));
+
+        WhereCondition condition = strategy.getSqlSegment(SqlType.SELECT, "del_flag");
+        Assertions.assertEquals("del_flag = ? ", condition.getExpr());
+        Assertions.assertEquals(Boolean.FALSE, condition.getValue());
+    }
+
+    @Test
+    public void logicFieldIntStrategyDefaultsOnInsertAndUpdate() {
+
+        LogicFieldIntStrategy strategy = new LogicFieldIntStrategy();
+        Assertions.assertEquals(0, strategy.getValue(SqlType.INSERT, FillStrategy.DEFAULT_NONE));
+        Assertions.assertEquals(0, strategy.getValue(SqlType.UPDATE, FillStrategy.DEFAULT_NONE));
+        Assertions.assertEquals(1, strategy.getValue(SqlType.DELETE, FillStrategy.DEFAULT_NONE));
+    }
+
+    @Test
+    public void noneFillStrategyNeverSupportsAndReturnsEmptyString() {
+
+        NoneFillStrategy strategy = new NoneFillStrategy();
+        for (SqlType sqlType : SqlType.values()) {
+            Assertions.assertFalse(strategy.isSupport(sqlType));
+        }
+        Assertions.assertEquals("", strategy.getValue(SqlType.INSERT, null));
     }
 }

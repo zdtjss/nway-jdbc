@@ -6,9 +6,19 @@ import com.nway.spring.jdbc.annotation.Column;
 import com.nway.spring.jdbc.annotation.Table;
 import com.nway.spring.jdbc.annotation.enums.ColumnType;
 import com.nway.spring.jdbc.performance.entity.Computer;
+import com.nway.spring.jdbc.sql.builder.BatchInsertBuilder;
+import com.nway.spring.jdbc.sql.builder.BatchUpdateByIdBuilder;
+import com.nway.spring.jdbc.sql.builder.BatchUpdateBuilder;
+import com.nway.spring.jdbc.sql.builder.DeleteBuilder;
 import com.nway.spring.jdbc.sql.builder.ISqlBuilder;
+import com.nway.spring.jdbc.sql.builder.InsertBuilder;
 import com.nway.spring.jdbc.sql.builder.QueryBuilder;
+import com.nway.spring.jdbc.sql.builder.SqlBuilderException;
+import com.nway.spring.jdbc.sql.builder.SqlOperator;
+import com.nway.spring.jdbc.sql.builder.UpdateBeanBuilder;
 import com.nway.spring.jdbc.sql.builder.UpdateBuilder;
+import com.nway.spring.jdbc.sql.fill.LocalDateTimeNow;
+import com.nway.spring.jdbc.sql.function.SFunction;
 import com.nway.spring.jdbc.sql.permission.WhereCondition;
 import lombok.Data;
 import org.junit.jupiter.api.Assertions;
@@ -27,10 +37,14 @@ import org.springframework.transaction.annotation.EnableTransactionManagement;
 
 import javax.sql.DataSource;
 import java.sql.SQLSyntaxErrorException;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 @SpringJUnitConfig(classes = QueryBuilderTest.Config.class)
 public class QueryBuilderTest {
@@ -571,6 +585,657 @@ public class QueryBuilderTest {
         } catch (BadSqlGrammarException e) {
             Assertions.assertTrue(e.getMessage().toLowerCase().contains("t_nway_abc"));
         }
+    }
+
+    @Test
+    public void updateBuilderValidatesAndBuildsSql() {
+        Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.update(Plain.class).eq(Plain::getId, 1L).getSql());
+        Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.update(Plain.class).ignoreInvalid(true).set(Plain::getName, null)
+                        .eq(Plain::getId, 1L).getSql());
+
+        SqlBuilderException noWhere = Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.update(Plain.class).set(Plain::getName, "x").getSql());
+        Assertions.assertTrue(noWhere.getMessage().contains("必须指定 where 条件"));
+
+        UpdateBuilder full = SQL.update(Plain.class).set(Plain::getName, "x").allowFullTable(true);
+        Assertions.assertEquals("update t_plain set name = ?", full.getSql());
+        Assertions.assertEquals(Collections.singletonList("x"), full.getParam());
+
+        UpdateBuilder builder = SQL.update(Plain.class)
+                .set(Plain::getName, "x")
+                .set(Plain::getAge, 3)
+                .increase(Plain::getAge)
+                .eq(Plain::getId, 1L);
+        Assertions.assertEquals("update t_plain set name = ?,age = ?,age = age + 1 where pk_id = ?", builder.getSql());
+        Assertions.assertEquals(Arrays.asList("x", 3, 1L), builder.getParam());
+        assertPlaceholderCount(builder);
+
+        UpdateBuilder setNull = SQL.update(Plain.class).set(Plain::getName, null).eq(Plain::getId, 1L);
+        Assertions.assertEquals("update t_plain set name = ? where pk_id = ?", setNull.getSql());
+        Assertions.assertNull(setNull.getParam().get(0));
+
+        Plain supplierBean = new Plain();
+        supplierBean.setName("supplier-set");
+        UpdateBuilder supplierSet = SQL.update(Plain.class).set(supplierBean::getName).eq(Plain::getId, 1L);
+        Assertions.assertEquals("update t_plain set name = ? where pk_id = ?", supplierSet.getSql());
+        Assertions.assertEquals(Arrays.asList("supplier-set", 1L), supplierSet.getParam());
+
+        Assertions.assertThrows(SqlBuilderException.class, () -> SQL.update(Plain.class).setTableName("bad name"));
+        UpdateBuilder renamed = SQL.update(Plain.class).set(Plain::getName, "x").eq(Plain::getId, 1L);
+        renamed.setTableName("t_other");
+        Assertions.assertEquals("update t_other set name = ? where pk_id = ?", renamed.getSql());
+    }
+
+    @Test
+    public void updateBuilderAppliesUpdateFillColumns() {
+        UpdateBuilder builder = SQL.update(FillPlain.class)
+                .set(FillPlain::getName, "filled")
+                .eq(FillPlain::getId, 5L);
+        Assertions.assertEquals("update t_plain set update_time = ?,name = ? where pk_id = ?", builder.getSql());
+        List<Object> params = builder.getParam();
+        Assertions.assertEquals(3, params.size());
+        Assertions.assertInstanceOf(LocalDateTime.class, params.get(0));
+        Assertions.assertEquals("filled", params.get(1));
+        Assertions.assertEquals(5L, params.get(2));
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void deleteBuilderValidatesWhereAndSupportsLogicDelete() {
+        SqlBuilderException noWhere = Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.delete(Plain.class).getSql());
+        Assertions.assertTrue(noWhere.getMessage().contains("必须指定 where 条件"));
+
+        DeleteBuilder full = SQL.delete(Plain.class).allowFullTable(true);
+        Assertions.assertEquals("delete from t_plain", full.getSql());
+        Assertions.assertTrue(full.getParam().isEmpty());
+
+        DeleteBuilder plain = SQL.delete(Plain.class).eq(Plain::getId, 2L);
+        Assertions.assertEquals("delete from t_plain where pk_id = ?", plain.getSql());
+        Assertions.assertEquals(Collections.singletonList(2L), plain.getParam());
+
+        DeleteBuilder logic = SQL.delete(LogicPlain.class).eq(LogicPlain::getId, 3L);
+        Assertions.assertTrue(logic.getSql().startsWith("update t_plain set del_flag = ? where pk_id = ?"));
+        List<Object> params = logic.getParam();
+        Assertions.assertEquals(3, params.size());
+        Assertions.assertEquals(Boolean.TRUE, params.get(0));
+        Assertions.assertEquals(3L, params.get(1));
+        Assertions.assertEquals(Boolean.FALSE, params.get(2));
+        assertPlaceholderCount(logic);
+
+        DeleteBuilder ignored = SQL.delete(LogicPlain.class).eq(LogicPlain::getId, 3L);
+        ignored.ignorePermission();
+        Assertions.assertTrue(ignored.getSql().startsWith("update t_plain set del_flag = ? where pk_id = ?"));
+        Assertions.assertEquals(Arrays.asList(Boolean.TRUE, 3L), ignored.getParam());
+
+        Assertions.assertThrows(SqlBuilderException.class, () -> SQL.delete(Plain.class).setTableName("bad;drop"));
+    }
+
+    @Test
+    public void insertAndBatchInsertBuildersValidateInput() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> SQL.insert(Plain.class).use(null));
+        Assertions.assertThrows(SqlBuilderException.class, () -> SQL.insert(Plain.class).getSql());
+        SqlBuilderException empty = Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.insert(Plain.class).use(new Plain()).getSql());
+        Assertions.assertTrue(empty.getMessage().contains("没有可写入的字段"));
+
+        Plain plain = new Plain();
+        plain.setId(10L);
+        plain.setName("n");
+        InsertBuilder insert = SQL.insert(Plain.class).use(plain);
+        Assertions.assertEquals("insert into t_plain (pk_id,name) values (?,?)", insert.getSql());
+        Assertions.assertEquals(insert.getSql(), insert.getSql());
+        Assertions.assertEquals(Arrays.asList(10L, "n"), insert.getParam());
+        assertPlaceholderCount(insert);
+
+        Assertions.assertThrows(SqlBuilderException.class, () -> insert.setTableName("bad;table"));
+        InsertBuilder renamed = SQL.insert(Plain.class).use(plain);
+        renamed.setTableName("t_other");
+        Assertions.assertEquals("insert into t_other (pk_id,name) values (?,?)", renamed.getSql());
+
+        Assertions.assertThrows(SqlBuilderException.class, () -> SQL.batchInsert(Plain.class).use(null));
+        Assertions.assertThrows(SqlBuilderException.class, () -> SQL.batchInsert(Plain.class).use(Collections.emptyList()));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> SQL.batchInsert(Plain.class).use(Arrays.asList(new Plain(), null)));
+        Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.batchInsert(Plain.class).use(Collections.singletonList(new Plain())));
+        Assertions.assertThrows(SqlBuilderException.class, () -> SQL.batchInsert(Plain.class).getSql());
+
+        Plain first = new Plain();
+        first.setId(1L);
+        first.setName("a");
+        Plain second = new Plain();
+        second.setId(2L);
+        BatchInsertBuilder batch = SQL.batchInsert(Plain.class).use(Arrays.asList(first, second));
+        Assertions.assertEquals("insert into t_plain (pk_id,name) values (?,?)", batch.getSql());
+        Assertions.assertEquals(batch.getSql(), batch.getSql());
+        List<Object> rows = batch.getParam();
+        Assertions.assertEquals(2, rows.size());
+        Assertions.assertArrayEquals(new Object[]{1L, "a"}, (Object[]) rows.get(0));
+        Assertions.assertArrayEquals(new Object[]{2L, null}, (Object[]) rows.get(1));
+
+        Assertions.assertThrows(SqlBuilderException.class, () -> batch.setTableName("bad table"));
+        BatchInsertBuilder renamedBatch = SQL.batchInsert(Plain.class).use(Arrays.asList(first, second));
+        renamedBatch.setTableName("t_other");
+        Assertions.assertEquals("insert into t_other (pk_id,name) values (?,?)", renamedBatch.getSql());
+    }
+
+    @Test
+    public void batchUpdateBuilderValidatesAndBuildsSql() {
+        Plain row = new Plain();
+        row.setId(1L);
+        row.setName("n");
+        row.setAge(2);
+
+        Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.batchUpdate(Plain.class).columns(Plain::getName).getSql());
+        Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.batchUpdate(Plain.class).columns(Plain::getName)
+                        .use(Collections.emptyList()).getSql());
+        SqlBuilderException noWhere = Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.batchUpdate(Plain.class).columns(Plain::getName)
+                        .use(Collections.singletonList(row)).getSql());
+        Assertions.assertTrue(noWhere.getMessage().contains("必须指定 where 条件"));
+
+        BatchUpdateBuilder full = SQL.batchUpdate(Plain.class).columns(Plain::getName)
+                .use(Collections.singletonList(row)).allowFullTable(true);
+        Assertions.assertEquals("update t_plain set name = ?", full.getSql());
+        Assertions.assertArrayEquals(new Object[]{"n"}, (Object[]) full.getParam().get(0));
+
+        BatchUpdateBuilder byId = SQL.batchUpdate(Plain.class).columns(Plain::getName, Plain::getAge)
+                .addCondition(Plain::getId, SqlOperator.EQ).use(Collections.singletonList(row));
+        Assertions.assertEquals("update t_plain set name = ?,age = ? where pk_id = ?", byId.getSql());
+        Assertions.assertEquals(1, byId.getParam().size());
+        Assertions.assertArrayEquals(new Object[]{"n", 2, 1L}, (Object[]) byId.getParam().get(0));
+
+        BatchUpdateBuilder nullConditions = SQL.batchUpdate(Plain.class).columns(Plain::getName)
+                .addCondition(Plain::getAge, SqlOperator.IS_NULL)
+                .addCondition(Plain::getName, SqlOperator.IS_NOT_NULL)
+                .use(Collections.singletonList(row));
+        Assertions.assertEquals("update t_plain set name = ? where age is null and name is not null",
+                nullConditions.getSql());
+        Assertions.assertArrayEquals(new Object[]{"n"}, (Object[]) nullConditions.getParam().get(0));
+
+        Assertions.assertThrows(SqlBuilderException.class,
+                () -> SQL.batchUpdate(Plain.class).setTableName("bad name"));
+        BatchUpdateBuilder renamed = SQL.batchUpdate(Plain.class).columns(Plain::getName)
+                .use(Collections.singletonList(row)).allowFullTable(true);
+        renamed.setTableName("t_other");
+        Assertions.assertEquals("update t_other set name = ?", renamed.getSql());
+
+        Assertions.assertFalse(SQL.batchUpdate(Plain.class).columns(Plain::getName)
+                .use(Collections.singletonList(row)).allowFullTable(true).isConditionOnId());
+        Assertions.assertTrue(byId.isConditionOnId());
+        Assertions.assertFalse(SQL.batchUpdate(Plain.class).columns(Plain::getName)
+                .addCondition(Plain::getId, SqlOperator.GE).use(Collections.singletonList(row)).isConditionOnId());
+        Assertions.assertFalse(SQL.batchUpdate(Plain.class).columns(Plain::getName)
+                .addCondition(Plain::getName, SqlOperator.EQ).use(Collections.singletonList(row)).isConditionOnId());
+    }
+
+    @Test
+    public void batchUpdateBuilderHandlesDefaultColumnsFillPermissionAndMultiValueOnly() {
+        FillPlain fillRow = new FillPlain();
+        fillRow.setId(1L);
+        fillRow.setName("f");
+        BatchUpdateBuilder defaultColumns = SQL.batchUpdate(FillPlain.class)
+                .addCondition(FillPlain::getId, SqlOperator.EQ).use(Collections.singletonList(fillRow));
+        Assertions.assertEquals("update t_plain set name = ?,update_time = ? where pk_id = ?", defaultColumns.getSql());
+        Object[] defaultParams = (Object[]) defaultColumns.getParam().get(0);
+        Assertions.assertEquals(3, defaultParams.length);
+        Assertions.assertEquals("f", defaultParams[0]);
+        Assertions.assertInstanceOf(LocalDateTime.class, defaultParams[1]);
+        Assertions.assertEquals(1L, defaultParams[2]);
+
+        BatchUpdateBuilder explicitColumns = SQL.batchUpdate(FillPlain.class).columns(FillPlain::getName)
+                .addCondition(FillPlain::getId, SqlOperator.EQ).use(Collections.singletonList(fillRow));
+        Assertions.assertEquals("update t_plain set name = ? where pk_id = ?", explicitColumns.getSql());
+        Assertions.assertArrayEquals(new Object[]{"f", 1L}, (Object[]) explicitColumns.getParam().get(0));
+
+        LogicPlain logicRow = new LogicPlain();
+        logicRow.setId(1L);
+        logicRow.setName("l");
+        BatchUpdateBuilder logic = SQL.batchUpdate(LogicPlain.class).columns(LogicPlain::getName)
+                .addCondition(LogicPlain::getId, SqlOperator.EQ).use(Collections.singletonList(logicRow));
+        Assertions.assertTrue(logic.getSql().startsWith("update t_plain set name = ? where pk_id = ? and del_flag = ?"));
+        Assertions.assertArrayEquals(new Object[]{"l", 1L, Boolean.FALSE},
+                (Object[]) logic.getParam().get(0));
+
+        MvPlain mvRow = new MvPlain();
+        mvRow.setId(1L);
+        mvRow.setTags(Arrays.asList("a"));
+        BatchUpdateBuilder mvOnly = SQL.batchUpdate(MvPlain.class).columns(MvPlain::getTags)
+                .addCondition(MvPlain::getId, SqlOperator.EQ).use(Collections.singletonList(mvRow));
+        Assertions.assertEquals(Collections.singletonList("tag"), mvOnly.getColumns());
+        Assertions.assertFalse(mvOnly.hasUpdateColumns());
+        Assertions.assertThrows(SqlBuilderException.class, mvOnly::getSql);
+        Assertions.assertEquals(Collections.singletonList(mvRow), mvOnly.getData());
+    }
+
+    @Test
+    public void batchUpdateByIdBuilderValidatesAndBuildsSql() {
+        Plain row = new Plain();
+        row.setId(1L);
+        row.setName("n");
+        row.setAge(2);
+
+        Assertions.assertThrows(SqlBuilderException.class,
+                () -> new BatchUpdateByIdBuilder(Plain.class).columns(Plain::getName).getSql());
+        Assertions.assertThrows(SqlBuilderException.class,
+                () -> new BatchUpdateByIdBuilder(Plain.class).columns(Plain::getName)
+                        .use(Collections.emptyList()).getSql());
+
+        BatchUpdateByIdBuilder builder = new BatchUpdateByIdBuilder(Plain.class)
+                .columns(Plain::getName, Plain::getAge).use(Collections.singletonList(row));
+        Assertions.assertEquals("update t_plain set name = ?,age = ? where pk_id = ?", builder.getSql());
+        Assertions.assertEquals(1, builder.getParam().size());
+        Assertions.assertArrayEquals(new Object[]{"n", 2, 1L}, (Object[]) builder.getParam().get(0));
+
+        BatchUpdateByIdBuilder supplierColumns = new BatchUpdateByIdBuilder(Plain.class)
+                .columns(row::getName).use(Collections.singletonList(row));
+        Assertions.assertEquals("update t_plain set name = ? where pk_id = ?", supplierColumns.getSql());
+        Assertions.assertArrayEquals(new Object[]{"n", 1L}, (Object[]) supplierColumns.getParam().get(0));
+
+        Plain missingId = new Plain();
+        missingId.setName("no-id");
+        BatchUpdateByIdBuilder noId = new BatchUpdateByIdBuilder(Plain.class)
+                .columns(Plain::getName).use(Collections.singletonList(missingId));
+        SqlBuilderException noIdEx = Assertions.assertThrows(SqlBuilderException.class, noId::getSql);
+        Assertions.assertTrue(noIdEx.getMessage().contains("主键为空"));
+
+        BatchUpdateByIdBuilder badColumn = new BatchUpdateByIdBuilder(Plain.class)
+                .columns("not_exist").use(Collections.singletonList(row));
+        SqlBuilderException badColumnEx = Assertions.assertThrows(SqlBuilderException.class, badColumn::getSql);
+        Assertions.assertTrue(badColumnEx.getMessage().contains("未映射"));
+
+        MvPlain mvRow = new MvPlain();
+        mvRow.setId(1L);
+        mvRow.setName("m");
+        mvRow.setTags(Arrays.asList("a"));
+        BatchUpdateByIdBuilder defaultColumns = new BatchUpdateByIdBuilder(MvPlain.class)
+                .use(Collections.singletonList(mvRow));
+        Assertions.assertEquals("update t_plain set name = ? where pk_id = ?", defaultColumns.getSql());
+        Assertions.assertArrayEquals(new Object[]{"m", 1L}, (Object[]) defaultColumns.getParam().get(0));
+
+        BatchUpdateByIdBuilder onlyMv = new BatchUpdateByIdBuilder(MvPlain.class)
+                .columns(MvPlain::getTags).use(Collections.singletonList(mvRow));
+        Assertions.assertFalse(onlyMv.hasUpdateColumns());
+        Assertions.assertThrows(SqlBuilderException.class, onlyMv::getSql);
+
+        LogicPlain logicRow = new LogicPlain();
+        logicRow.setId(1L);
+        logicRow.setName("l");
+        BatchUpdateByIdBuilder logic = new BatchUpdateByIdBuilder(LogicPlain.class)
+                .columns(LogicPlain::getName).use(Collections.singletonList(logicRow));
+        Assertions.assertTrue(logic.getSql().startsWith("update t_plain set name = ? where pk_id = ? and del_flag = ?"));
+        Assertions.assertArrayEquals(new Object[]{"l", 1L, Boolean.FALSE},
+                (Object[]) logic.getParam().get(0));
+
+        Assertions.assertThrows(SqlBuilderException.class,
+                () -> new BatchUpdateByIdBuilder(Plain.class).setTableName("bad name"));
+        BatchUpdateByIdBuilder renamed = new BatchUpdateByIdBuilder(Plain.class)
+                .columns(Plain::getName).use(Collections.singletonList(row));
+        renamed.setTableName("t_other");
+        Assertions.assertEquals("update t_other set name = ? where pk_id = ?", renamed.getSql());
+    }
+
+    @Test
+    public void updateBeanBuilderValidatesColumnsAndIsIdempotent() {
+        Plain bean = new Plain();
+        bean.setId(1L);
+        bean.setName("n");
+
+        UpdateBeanBuilder builder = new UpdateBeanBuilder(Plain.class, bean).columns(Plain::getName);
+        builder.eq(Plain::getId, 1L);
+        Assertions.assertTrue(builder.hasUpdateColumns());
+        Assertions.assertEquals("update t_plain set name = ? where pk_id = ?", builder.getSql());
+        Assertions.assertEquals("update t_plain set name = ? where pk_id = ?", builder.getSql());
+        Assertions.assertEquals(Arrays.asList("n", 1L), builder.getParam());
+
+        UpdateBeanBuilder unknown = new UpdateBeanBuilder(Plain.class, bean).columns("not_exist");
+        Assertions.assertThrows(SqlBuilderException.class, unknown::getSql);
+
+        Plain empty = new Plain();
+        empty.setId(1L);
+        UpdateBeanBuilder noColumns = new UpdateBeanBuilder(Plain.class, empty).columns(Plain::getName);
+        Assertions.assertFalse(noColumns.hasUpdateColumns());
+        Assertions.assertThrows(SqlBuilderException.class, noColumns::getSql);
+
+        UpdateBeanBuilder byObject = new UpdateBeanBuilder(bean);
+        byObject.eq(Plain::getId, 1L);
+        Assertions.assertTrue(byObject.hasUpdateColumns());
+        Assertions.assertEquals("update t_plain set name = ? where pk_id = ?", byObject.getSql());
+        Assertions.assertEquals(Arrays.asList("n", 1L), byObject.getParam());
+    }
+
+    @Test
+    public void stringAndSupplierConditionOverloadsProduceExpectedSql() {
+        ExampleEntity exampleEntity = new ExampleEntity();
+        exampleEntity.setString("abc");
+
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .like("string", "a_b")
+                .likeLeft("string", "left%")
+                .likeRight("string", "right_")
+                .notLike("string", 123)
+                .like(ExampleEntity::getString, () -> "sup%")
+                .notLike(ExampleEntity::getString, () -> "nsup_")
+                .likeLeft(ExampleEntity::getString, () -> "lsup_")
+                .likeRight(ExampleEntity::getString, () -> "rsup")
+                .likeLeft(exampleEntity::getString)
+                .likeRight(exampleEntity::getString)
+                .notLike(exampleEntity::getString);
+        builder.ignorePermission();
+
+        String sql = builder.getSql();
+        String where = sql.substring(sql.indexOf(" where "));
+        Assertions.assertEquals(" where string like ? escape '/' and string like ? escape '/'"
+                + " and string like ? escape '/' and string not like ? escape '/'"
+                + " and string like ? escape '/' and string not like ? escape '/'"
+                + " and string like ? escape '/' and string like ? escape '/'"
+                + " and string like ? escape '/' and string like ? escape '/'"
+                + " and string not like ? escape '/'", where);
+        Assertions.assertEquals(Arrays.asList("%a/_b%", "%left/%", "right/_%", "%123%",
+                "%sup/%%", "%nsup/_%", "%lsup/_", "rsup%", "%abc", "abc%", "%abc%"), builder.getParam());
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void supplierBetweenOverloadsProduceExpectedSql() {
+        ExampleEntity exampleEntity = new ExampleEntity();
+        exampleEntity.setId(9L);
+
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .between(ExampleEntity::getId, () -> 1L, () -> 2L)
+                .between("pk_id", () -> 3L, () -> 4L)
+                .notBetween("pk_id", () -> 5L, () -> 6L)
+                .notBetween(ExampleEntity::getId, () -> 7L, () -> 8L)
+                .between(exampleEntity::getId, () -> 9L, () -> 10L)
+                .notBetween(exampleEntity::getId, () -> 11L, () -> 12L);
+        builder.ignorePermission();
+
+        String sql = builder.getSql();
+        String where = sql.substring(sql.indexOf(" where "));
+        Assertions.assertEquals(" where pk_id between ? and ? and pk_id between ? and ?"
+                + " and pk_id not between ? and ? and pk_id not between ? and ?"
+                + " and pk_id between ? and ? and pk_id not between ? and ?", where);
+        Assertions.assertEquals(Arrays.asList(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L),
+                builder.getParam());
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void appendConditionSupportsScalarCollectionAndArrayValues() {
+        QueryBuilder builder = SQL.query(ExampleEntity.class);
+        builder.appendCondition(null);
+        builder.appendCondition(new WhereCondition("", "ignored"));
+        builder.appendCondition(new WhereCondition("pk_id = ?", 1L));
+        builder.appendCondition(new WhereCondition("pk_id in (?,?)", Arrays.asList(2L, 3L)));
+        builder.appendCondition(new WhereCondition("pk_id in (?,?)", new Object[]{4L, 5L}));
+        builder.ignorePermission();
+
+        String sql = builder.getSql();
+        Assertions.assertTrue(sql.contains("pk_id = ?"));
+        Assertions.assertTrue(sql.contains("pk_id in (?,?)"));
+        Assertions.assertEquals(Arrays.asList(1L, 2L, 3L, 4L, 5L), builder.getParam());
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void getParamInitializesPermissionBeforeSql() {
+        QueryBuilder builder = SQL.query(Computer.class);
+        List<Object> params = builder.getParam();
+        Assertions.assertEquals(2, params.size());
+        String sql = builder.getSql();
+        Assertions.assertTrue(sql.contains("( production_date <> ? or keyboard_id <> ? )"));
+        Assertions.assertEquals(2, builder.getParam().size());
+        Assertions.assertEquals(2, params.size());
+        Assertions.assertEquals(sql, builder.getSql());
+    }
+
+    @Test
+    public void mvInValidatesParamsAndMultipleConditionsAreIdempotent() {
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> SQL.query(ExampleEntity.class).mvIn(ExampleEntity::getMv, null));
+
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .mvIn(ExampleEntity::getMv, Arrays.asList("a", "b"))
+                .mvIn(ExampleEntity::getMv2, Collections.singletonList("c"));
+        builder.ignorePermission();
+        String sql = builder.getSql();
+        Assertions.assertEquals(sql, builder.getSql());
+        Assertions.assertTrue(sql.contains(" from t_nway t0"));
+        Assertions.assertTrue(sql.contains("exists (select 1 from t_nway_mv t1 where t1.fk = t0.pk_id and t1.mv in (?,?))"));
+        Assertions.assertTrue(sql.contains("exists (select 1 from t_nway_mv2 t2 where t2.fk = t0.pk_id and t2.mv2 in (?))"));
+        Assertions.assertEquals(Arrays.asList("a", "b", "c"), builder.getParam());
+        assertPlaceholderCount(builder);
+
+        QueryBuilder empty = SQL.query(ExampleEntity.class)
+                .mvIn(ExampleEntity::getMv, Collections.emptyList());
+        empty.ignorePermission();
+        Assertions.assertTrue(empty.getSql().contains("1 = 0"));
+        Assertions.assertEquals(0, empty.getParam().size());
+
+        QueryBuilder ignored = SQL.query(ExampleEntity.class).ignoreInvalid(true)
+                .mvIn(ExampleEntity::getMv, Collections.emptyList());
+        ignored.ignorePermission();
+        Assertions.assertFalse(ignored.getSql().contains("exists"));
+        Assertions.assertEquals(0, ignored.getParam().size());
+    }
+
+    @Test
+    public void queryBuilderOrderingGroupingAndColumnVariants() {
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .withColumn("pk_id", "string")
+                .excludeColumn(ExampleEntity::getString)
+                .groupBy("pk_id", "string")
+                .orderBy("pk_id", "string")
+                .andOrderByAsc("pk_id")
+                .andOrderByDesc("string");
+        builder.ignorePermission();
+        Assertions.assertEquals("select pk_id,string from t_nway group by pk_id,string"
+                + " order by pk_id,string,pk_id asc,string desc", builder.getSql());
+
+        QueryBuilder excluded = SQL.query(ExampleEntity.class).excludeColumn(ExampleEntity::getString);
+        excluded.ignorePermission();
+        String excludedSql = excluded.getSql();
+        Assertions.assertFalse(excludedSql.substring(0, excludedSql.indexOf(" from ")).contains("string"));
+
+        QueryBuilder excludedByName = SQL.query(ExampleEntity.class).excludeColumn("string");
+        excludedByName.ignorePermission();
+        String excludedByNameSql = excludedByName.getSql();
+        Assertions.assertFalse(excludedByNameSql.substring(0, excludedByNameSql.indexOf(" from ")).contains("string"));
+
+        QueryBuilder descStrings = SQL.query(ExampleEntity.class).orderByDesc("pk_id", "string");
+        descStrings.ignorePermission();
+        Assertions.assertTrue(descStrings.getSql().endsWith(" order by pk_id desc,string desc"));
+
+        QueryBuilder functionDesc = SQL.query(ExampleEntity.class)
+                .orderBy(ExampleEntity::getId).andOrderByDesc(ExampleEntity::getString);
+        functionDesc.ignorePermission();
+        Assertions.assertTrue(functionDesc.getSql().endsWith(" order by pk_id,string desc"));
+
+        QueryBuilder emptyClauses = SQL.query(ExampleEntity.class)
+                .groupBy((String[]) null).groupBy(new String[0])
+                .orderBy((String[]) null).orderBy(new String[0])
+                .orderByDesc((String[]) null).orderByDesc(new String[0])
+                .andOrderByAsc((String[]) null).andOrderByDesc((String[]) null);
+        emptyClauses.ignorePermission();
+        String emptySql = emptyClauses.getSql();
+        Assertions.assertFalse(emptySql.contains(" group by "));
+        Assertions.assertFalse(emptySql.contains(" order by "));
+
+        @SuppressWarnings("unchecked")
+        SFunction<ExampleEntity, Object>[] noFunctionColumns = new SFunction[0];
+        QueryBuilder emptyFunctions = SQL.query(ExampleEntity.class)
+                .groupBy(noFunctionColumns).orderBy(noFunctionColumns).orderByDesc(noFunctionColumns);
+        emptyFunctions.ignorePermission();
+        String emptyFunctionSql = emptyFunctions.getSql();
+        Assertions.assertFalse(emptyFunctionSql.contains(" group by "));
+        Assertions.assertFalse(emptyFunctionSql.contains(" order by "));
+
+        QueryBuilder noHaving = SQL.query(ExampleEntity.class).having(e -> { });
+        noHaving.ignorePermission();
+        Assertions.assertFalse(noHaving.getSql().contains(" having "));
+    }
+
+    @Test
+    public void inAndNotInSupportEmptyCollectionsNonListAndLargeBatches() {
+        QueryBuilder emptyIn = SQL.query(ExampleEntity.class)
+                .in(ExampleEntity::getId, Collections.emptyList());
+        emptyIn.ignorePermission();
+        Assertions.assertTrue(emptyIn.getSql().contains("1 = 0"));
+        Assertions.assertEquals(0, emptyIn.getParam().size());
+
+        QueryBuilder emptyNotIn = SQL.query(ExampleEntity.class)
+                .notIn(ExampleEntity::getId, Collections.emptyList());
+        emptyNotIn.ignorePermission();
+        Assertions.assertTrue(emptyNotIn.getSql().contains("1 = 1"));
+        Assertions.assertEquals(0, emptyNotIn.getParam().size());
+
+        Set<Long> ids = new LinkedHashSet<>(Arrays.asList(1L, 2L, 3L));
+        QueryBuilder setIn = SQL.query(ExampleEntity.class).in(ExampleEntity::getId, ids);
+        setIn.ignorePermission();
+        Assertions.assertTrue(setIn.getSql().contains("pk_id in (?,?,?)"));
+        Assertions.assertEquals(Arrays.asList(1L, 2L, 3L), setIn.getParam());
+        assertPlaceholderCount(setIn);
+
+        List<Long> large = new ArrayList<>();
+        for (long i = 0; i < 1001; i++) {
+            large.add(i);
+        }
+        QueryBuilder largeNotIn = SQL.query(ExampleEntity.class).notIn(ExampleEntity::getId, large);
+        largeNotIn.ignorePermission();
+        String sql = largeNotIn.getSql();
+        Assertions.assertTrue(sql.contains(") and pk_id not in (?)"));
+        Assertions.assertEquals(1001, largeNotIn.getParam().size());
+        assertPlaceholderCount(largeNotIn);
+    }
+
+    @Test
+    public void ignoreInvalidSkipsAllConditionOverloads() {
+        ExampleEntity entity = new ExampleEntity();
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .ignoreInvalid(true)
+                .eq(entity::getId)
+                .eq(ExampleEntity::getId, (Object) null)
+                .eq("pk_id", null)
+                .ne(entity::getId)
+                .ne("pk_id", null)
+                .ne(ExampleEntity::getId, (Object) null)
+                .gt(entity::getId)
+                .gt("pk_id", null)
+                .gt(ExampleEntity::getId, (Object) null)
+                .ge(entity::getId)
+                .ge("pk_id", null)
+                .ge(ExampleEntity::getId, (Object) null)
+                .lt(entity::getId)
+                .lt("pk_id", null)
+                .lt(ExampleEntity::getId, (Object) null)
+                .le(entity::getId)
+                .le("pk_id", null)
+                .le(ExampleEntity::getId, (Object) null)
+                .like(() -> null)
+                .like("string", null)
+                .like(ExampleEntity::getString, (Object) null)
+                .like(ExampleEntity::getString, () -> null)
+                .notLike(() -> null)
+                .notLike("string", (Object) null)
+                .notLike(ExampleEntity::getString, (Object) null)
+                .notLike(ExampleEntity::getString, () -> null)
+                .likeLeft(() -> null)
+                .likeLeft("string", null)
+                .likeLeft(ExampleEntity::getString, (String) null)
+                .likeLeft(ExampleEntity::getString, () -> null)
+                .likeRight(() -> null)
+                .likeRight("string", null)
+                .likeRight(ExampleEntity::getString, (String) null)
+                .likeRight(ExampleEntity::getString, () -> null)
+                .between(ExampleEntity::getId, (Object) null, (Object) null)
+                .between("pk_id", (Object) null, (Object) null)
+                .between(ExampleEntity::getId, () -> null, () -> null)
+                .between("pk_id", () -> null, () -> null)
+                .notBetween(ExampleEntity::getId, (Object) null, (Object) null)
+                .notBetween("pk_id", () -> null, () -> null)
+                .in(ExampleEntity::getId, Collections.emptyList())
+                .notIn(ExampleEntity::getId, Collections.emptyList());
+        builder.ignorePermission();
+
+        Assertions.assertFalse(builder.getSql().contains(" where "));
+        Assertions.assertTrue(builder.getParam().isEmpty());
+    }
+
+    @Test
+    public void ignoreInvalidDeepFalseKeepsIgnoreInvalidSetting() {
+        QueryBuilder builder = SQL.query(ExampleEntity.class)
+                .ignoreInvalidDeep(true)
+                .ignoreInvalidDeep(false)
+                .eq(ExampleEntity::getString, null)
+                .eq(ExampleEntity::getWwInt, "");
+        builder.ignorePermission();
+        String sql = builder.getSql();
+        String where = sql.substring(sql.indexOf(" where "));
+        Assertions.assertFalse(where.contains("string"));
+        Assertions.assertTrue(where.contains("w_int"));
+        assertPlaceholderCount(builder);
+    }
+
+    @Test
+    public void buildersRejectInvalidTableName() {
+        ISqlBuilder[] builders = {
+                SQL.query(Plain.class),
+                SQL.insert(Plain.class),
+                SQL.batchInsert(Plain.class),
+                SQL.update(Plain.class),
+                new UpdateBeanBuilder(Plain.class, new Plain()),
+                SQL.batchUpdate(Plain.class),
+                new BatchUpdateByIdBuilder(Plain.class),
+                SQL.delete(Plain.class)
+        };
+        for (ISqlBuilder builder : builders) {
+            Assertions.assertThrows(SqlBuilderException.class,
+                    () -> builder.setTableName("t_plain; drop table t_user"));
+        }
+    }
+
+    @Data
+    @Table("t_plain")
+    public static class Plain {
+        @Column(name = "pk_id", type = ColumnType.ID)
+        private Long id;
+        private String name;
+        private Integer age;
+    }
+
+    @Data
+    @Table("t_plain")
+    public static class FillPlain {
+        @Column(name = "pk_id", type = ColumnType.ID)
+        private Long id;
+        private String name;
+        @Column(name = "update_time", fillStrategy = LocalDateTimeNow.class)
+        private LocalDateTime updateTime;
+    }
+
+    @Data
+    @Table("t_plain")
+    public static class LogicPlain {
+        @Column(name = "pk_id", type = ColumnType.ID)
+        private Long id;
+        private String name;
+        @Column(name = "del_flag", fillStrategy = LogicFieldStrategy.class, permissionStrategy = LogicFieldStrategy.class)
+        private Boolean deleted;
+    }
+
+    @Data
+    @Table("t_plain")
+    public static class MvPlain {
+        @Column(name = "pk_id", type = ColumnType.ID)
+        private Long id;
+        private String name;
+        @Column(name = "tag", type = ColumnType.MULTI_VALUE)
+        private List<String> tags;
     }
 
     @Data

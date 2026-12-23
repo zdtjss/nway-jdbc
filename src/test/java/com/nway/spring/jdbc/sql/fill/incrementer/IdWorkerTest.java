@@ -99,6 +99,86 @@ class IdWorkerTest {
         }
     }
 
+    @Test
+    void sequenceRecoversFromSmallAndMediumClockRollback() {
+
+        long base = 1700000000000L;
+
+        ScriptedClockSequence small = new ScriptedClockSequence(base, base, base - 1, base);
+        long smallFirst = small.nextId();
+        long smallSecond = small.nextId();
+        Assertions.assertTrue(smallFirst > 0);
+        Assertions.assertTrue(smallSecond > 0);
+        Assertions.assertNotEquals(smallFirst, smallSecond);
+        Assertions.assertEquals(1L, small.getClockDriftCount());
+
+        ScriptedClockSequence medium = new ScriptedClockSequence(base, base, base - 20, base);
+        long mediumFirst = medium.nextId();
+        long mediumSecond = medium.nextId();
+        Assertions.assertTrue(mediumFirst > 0);
+        Assertions.assertTrue(mediumSecond > 0);
+        Assertions.assertNotEquals(mediumFirst, mediumSecond);
+        Assertions.assertEquals(1L, medium.getClockDriftCount());
+    }
+
+    @Test
+    void sequenceRejectsClockRollbackWhenWaitCannotRecover() {
+
+        long base = 1700000000000L;
+
+        ScriptedClockSequence small = new ScriptedClockSequence(base);
+        small.nextId();
+        small.setNow(base - 1);
+        IllegalStateException smallEx = Assertions.assertThrows(IllegalStateException.class, small::nextId);
+        Assertions.assertTrue(smallEx.getMessage().contains("after waiting"));
+        Assertions.assertEquals(1L, small.getClockDriftCount());
+
+        ScriptedClockSequence medium = new ScriptedClockSequence(base);
+        medium.nextId();
+        medium.setNow(base - 20);
+        IllegalStateException mediumEx = Assertions.assertThrows(IllegalStateException.class, medium::nextId);
+        Assertions.assertTrue(mediumEx.getMessage().contains("exceeded recovery wait"));
+        Assertions.assertEquals(1L, medium.getClockDriftCount());
+    }
+
+    @Test
+    void sequenceRejectsTimestampOutsideSupportedRange() {
+
+        long twepoch = 1519740777809L;
+        long maxDelta = ~(-1L << 41);
+
+        ScriptedClockSequence beforeEpoch = new ScriptedClockSequence(twepoch - 1);
+        IllegalStateException beforeEx = Assertions.assertThrows(IllegalStateException.class, beforeEpoch::nextId);
+        Assertions.assertTrue(beforeEx.getMessage().contains("Timestamp overflow"));
+
+        ScriptedClockSequence beyondMax = new ScriptedClockSequence(twepoch + maxDelta + 1);
+        IllegalStateException beyondEx = Assertions.assertThrows(IllegalStateException.class, beyondMax::nextId);
+        Assertions.assertTrue(beyondEx.getMessage().contains("Timestamp overflow"));
+    }
+
+    @Test
+    void sequenceGeneratesUniqueIdsWhenSameMillisecondSequenceExhausted() {
+
+        long base = 1700000000000L;
+        AdvancingClockSequence sequence = new AdvancingClockSequence(base, 5000);
+        Set<Long> ids = ConcurrentHashMap.newKeySet();
+
+        for (int i = 0; i < 5000; i++) {
+            long id = sequence.nextId();
+            Assertions.assertTrue(id > 0);
+            Assertions.assertTrue(ids.add(id), "同一毫秒序列号用尽后应等待下一毫秒且不重复");
+        }
+        Assertions.assertEquals(5000, ids.size());
+    }
+
+    @Test
+    void defaultSequenceConstructorGeneratesPositiveId() {
+
+        Sequence sequence = new Sequence();
+        Assertions.assertTrue(sequence.nextId() > 0);
+        Assertions.assertEquals(0L, sequence.getClockDriftCount());
+    }
+
     private static class FakeClockSequence extends Sequence {
 
         private long now;
@@ -115,6 +195,50 @@ class IdWorkerTest {
         @Override
         protected long timeGen() {
             return now;
+        }
+    }
+
+    private static class ScriptedClockSequence extends Sequence {
+
+        private long now;
+        private final long[] scripted;
+        private int index;
+
+        private ScriptedClockSequence(long now, long... scripted) {
+            super(0, 0);
+            this.now = now;
+            this.scripted = scripted;
+        }
+
+        private void setNow(long now) {
+            this.now = now;
+        }
+
+        @Override
+        protected long timeGen() {
+            if (index < scripted.length) {
+                return scripted[index++];
+            }
+            return now;
+        }
+    }
+
+    private static class AdvancingClockSequence extends Sequence {
+
+        private final long base;
+        private final int callsBeforeAdvance;
+        private int calls;
+
+        private AdvancingClockSequence(long base, int callsBeforeAdvance) {
+            super(0, 0);
+            this.base = base;
+            this.callsBeforeAdvance = callsBeforeAdvance;
+        }
+
+        @Override
+        protected long timeGen() {
+            calls++;
+            return calls > callsBeforeAdvance ? base + 1 : base;
         }
     }
 }

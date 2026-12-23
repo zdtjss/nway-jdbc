@@ -6,6 +6,7 @@ import com.nway.spring.jdbc.annotation.Table;
 import com.nway.spring.jdbc.annotation.enums.ColumnType;
 import com.nway.spring.jdbc.bean.processor.asm.AsmBeanProcessor;
 import com.nway.spring.jdbc.pagination.MysqlPaginationSupport;
+import com.nway.spring.jdbc.pagination.OraclePaginationSupport;
 import com.nway.spring.jdbc.pagination.Page;
 import com.nway.spring.jdbc.sql.LogicFieldStrategy;
 import com.nway.spring.jdbc.sql.SQL;
@@ -18,17 +19,26 @@ import lombok.Data;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.dao.IncorrectResultSizeDataAccessException;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -828,6 +838,289 @@ class SqlExecutorTest {
         assertEquals(1, executor.queryList(trailingOr).size());
     }
 
+    @Test
+    void queryBeanRejectsMultipleRowsForDefaultAndAsmProcessor() {
+        assertThrows(IncorrectResultSizeDataAccessException.class,
+                () -> executor.queryBean("select * from t_user", UserAccount.class));
+
+        SqlExecutor asmExecutor = new SqlExecutor(dataSource);
+        asmExecutor.setBeanProcessor(new AsmBeanProcessor());
+        asmExecutor.afterPropertiesSet();
+        assertThrows(IncorrectResultSizeDataAccessException.class,
+                () -> asmExecutor.queryBean("select * from t_user", UserAccount.class));
+    }
+
+    @Test
+    void queryByIdWithMultiValueReturnsNullWhenRowMissing() {
+        assertNull(executor.queryById(999L, UserAccount.class, "tag"));
+        assertNull(executor.queryById(999L, UserAccount.class, UserAccount::getTags));
+        List<UserAccount> empty = executor.queryList(SQL.query(UserAccount.class)
+                .withMVColumn(UserAccount::getTags)
+                .eq(UserAccount::getId, 999L));
+        assertTrue(empty.isEmpty());
+    }
+
+    @Test
+    void insertRejectsNonListMultiValueAndMissingForeignKey() {
+        NonListMultiValue badType = new NonListMultiValue();
+        badType.setId(880001L);
+        badType.setTag("not-a-list");
+        SqlBuilderException typeEx = assertThrows(SqlBuilderException.class, () -> executor.insert(badType));
+        assertTrue(typeEx.getMessage().contains("java.util.List"));
+
+        MissingForeignKeyMultiValue missingFk = new MissingForeignKeyMultiValue();
+        missingFk.setRowId(880002L);
+        missingFk.setTags(Collections.singletonList("tag"));
+        SqlBuilderException fkEx = assertThrows(SqlBuilderException.class, () -> executor.insert(missingFk));
+        assertTrue(fkEx.getMessage().contains("主键不能为空"));
+    }
+
+    @Test
+    void batchInsertRejectsNullElementAndUpdateByIdRejectsNullObject() {
+        UserAccount user = newUser(70L, "batch-null");
+        assertThrows(IllegalArgumentException.class,
+                () -> executor.batchInsert(Arrays.asList(user, null)));
+        assertThrows(IllegalArgumentException.class,
+                () -> executor.updateById(null, UserAccount::getName));
+    }
+
+    @Test
+    void multiValueWriteFailureIsWrappedWithSubTableName() {
+        MissingSubTableMultiValue user = new MissingSubTableMultiValue();
+        user.setId(880003L);
+        user.setName("missing-sub-table");
+        user.setTags(Collections.singletonList("tag"));
+
+        SqlBuilderException ex = assertThrows(SqlBuilderException.class, () -> executor.insert(user));
+        assertTrue(ex.getMessage().contains("多值字段保存失败，子表：t_missing_mv_table"));
+    }
+
+    @Test
+    void batchUpdateByIdCountsSuccessNoInfoAndIgnoresExecuteFailed() {
+        SqlExecutor mixedResultExecutor = new SqlExecutor(dataSource);
+        mixedResultExecutor.setJdbcTemplate(new JdbcTemplate(dataSource) {
+            @Override
+            public int[] batchUpdate(String sql, List<Object[]> batchArgs, int[] argTypes) {
+                int[] results = super.batchUpdate(sql, batchArgs, argTypes);
+                int[] mixed = new int[results.length];
+                mixed[0] = Statement.EXECUTE_FAILED;
+                if (results.length > 1) {
+                    mixed[1] = Statement.SUCCESS_NO_INFO;
+                }
+                return mixed;
+            }
+        });
+        mixedResultExecutor.afterPropertiesSet();
+
+        UserAccount failed = newUser(1L, "execute-failed");
+        failed.setTags(Collections.singletonList("failed-tag"));
+        UserAccount ok = newUser(2L, "success-no-info");
+        ok.setTags(Collections.singletonList("ok-tag"));
+
+        assertEquals(1, mixedResultExecutor.batchUpdateById(Arrays.asList(failed, ok)));
+
+        assertEquals(0, jdbcTemplate.queryForObject(
+                "select count(*) from t_user_tag where fk = 1", Integer.class));
+        assertEquals(Collections.singletonList("ok-tag"),
+                mixedResultExecutor.queryById(2L, UserAccount.class, "tag").getTags());
+    }
+
+    @Test
+    void batchUpdateWithoutColumnsUpdatesOnlyMultiValueTable() {
+        jdbcTemplate.update("insert into t_user_tag(id,fk,tag,idx) values(7001,1,'old-tag',1)");
+        TagOnlyUser user = new TagOnlyUser();
+        user.setId(1L);
+        user.setTags(Arrays.asList("new-a", "new-b"));
+
+        BatchUpdateBuilder builder = SQL.batchUpdate(TagOnlyUser.class)
+                .use(Collections.singletonList(user));
+        assertEquals(0, executor.batchUpdate(builder));
+        assertEquals(Arrays.asList("new-a", "new-b"), jdbcTemplate.queryForList(
+                "select tag from t_user_tag where fk = 1 order by idx", String.class));
+    }
+
+    @Test
+    void paginationDialectDetectionSupportsOracleMariaDbAndRejectsUnsupportedDatabase() {
+        SqlExecutor oracle = new SqlExecutor(proxyDataSource("Oracle Database 19c"));
+        assertInstanceOf(OraclePaginationSupport.class, oracle.getPaginationSupport());
+
+        SqlExecutor mariaDb = new SqlExecutor(proxyDataSource("MariaDB"));
+        assertInstanceOf(MysqlPaginationSupport.class, mariaDb.getPaginationSupport());
+
+        SqlExecutor unsupported = new SqlExecutor(proxyDataSource("PostgreSQL"));
+        UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                unsupported::getPaginationSupport);
+        assertTrue(ex.getMessage().contains("PaginationSupport"));
+
+        SqlExecutor broken = new SqlExecutor(failingDataSource());
+        assertThrows(CannotGetJdbcConnectionException.class, broken::getPaginationSupport);
+    }
+
+    @Test
+    void setDataSourceInitializesDefaultJdbcTemplate() {
+        SqlExecutor custom = new SqlExecutor();
+        custom.setDataSource(dataSource);
+        custom.afterPropertiesSet();
+        assertNotNull(custom.getJdbcTemplate());
+        assertEquals("name1", custom.queryById(1L, UserAccount.class).getName());
+    }
+
+    @Test
+    void countSqlHandlesNestedOrderByCommentsQuotesAndEmptySql() {
+        Page<Map<String, Object>> nested = executor.queryPage(
+                "select id from t_user where id in (select id from t_user order by id) order by id",
+                null, 1, 2);
+        assertEquals(5L, nested.getTotal());
+        assertEquals(2, nested.getPageData().size());
+
+        Page<Map<String, Object>> blockComment = executor.queryPage(
+                "select id from t_user /* order by id */ where id > 0 order by id", null, 1, 10);
+        assertEquals(5L, blockComment.getTotal());
+
+        Page<Map<String, Object>> lineComment = executor.queryPage(
+                "select id from t_user -- order by id\nwhere id > 0 order by id", null, 1, 10);
+        assertEquals(5L, lineComment.getTotal());
+
+        Page<Map<String, Object>> escapedQuote = executor.queryPage(
+                "select id from t_user where name <> 'it''s order by' order by id", null, 1, 10);
+        assertEquals(5L, escapedQuote.getTotal());
+
+        Page<Map<String, Object>> trailingSemicolon = executor.queryPage(
+                "select id from t_user where id < 0;", null, 1, 10);
+        assertEquals(0L, trailingSemicolon.getTotal());
+
+        Page<Map<String, Object>> doubleQuotedAlias = executor.queryPage(
+                "select id as \"order by x\" from t_user order by id", null, 1, 10);
+        assertEquals(5L, doubleQuotedAlias.getTotal());
+
+        Page<Map<String, Object>> backtickAlias = executor.queryPage(
+                "select id as `order by x` from t_user order by id", null, 1, 10);
+        assertEquals(5L, backtickAlias.getTotal());
+
+        Page<UserAccount> beanPage = executor.queryPage(
+                "select * from t_user order by id", null, 1, 2, UserAccount.class);
+        assertEquals(5L, beanPage.getTotal());
+        assertEquals(2, beanPage.getPageData().size());
+
+        assertThrows(SqlBuilderException.class, () -> executor.queryPage("   ", null, 1, 10));
+        assertThrows(SqlBuilderException.class, () -> executor.queryPage("   ", null, 1, 10, UserAccount.class));
+    }
+
+    @Test
+    void defaultRowMapperRejectsMissingNoArgConstructorAndNullPrimitive() {
+        assertThrows(SqlBuilderException.class, () -> executor.queryList(
+                "select id,name from t_user where id = ?", NoDefaultCtorUser.class, 1L));
+
+        jdbcTemplate.update("insert into t_user(id,name,age) values(?,?,?)", 60L, "null-age", null);
+        DataRetrievalFailureException ex = assertThrows(DataRetrievalFailureException.class,
+                () -> executor.queryBean("select id,name,age from t_user where id = ?", PrimitiveAgeUser.class, 60L));
+        assertTrue(ex.getMessage().contains("基本类型"));
+    }
+
+    @Test
+    void asmBeanProcessorSupportsSqlExtractorAndMapsLocalTimeAndIsBooleanField() {
+        jdbcTemplate.execute("create table t_asm_types (id bigint primary key, local_time time, active boolean)");
+        jdbcTemplate.update("insert into t_asm_types(id,local_time,active) values(?,?,?)",
+                1L, Time.valueOf("10:20:30"), true);
+
+        AsmBeanProcessor processor = new AsmBeanProcessor();
+        processor.setSqlExtractor(rs -> "asm-types-fixed-key");
+        SqlExecutor asmExecutor = new SqlExecutor(dataSource);
+        asmExecutor.setBeanProcessor(processor);
+        asmExecutor.afterPropertiesSet();
+
+        AsmTimeEntity entity = asmExecutor.queryById(1L, AsmTimeEntity.class);
+        assertEquals(Long.valueOf(1L), entity.getId());
+        assertEquals(LocalTime.of(10, 20, 30), entity.getLocalTime());
+        assertTrue(entity.isActive());
+
+        AsmTimeEntity cached = asmExecutor.queryById(1L, AsmTimeEntity.class);
+        assertEquals(LocalTime.of(10, 20, 30), cached.getLocalTime());
+    }
+
+    @Test
+    void asmBeanProcessorFallsBackToReflectionForUnsupportedFieldType() {
+        jdbcTemplate.execute("create table t_asm_fallback (id bigint primary key, big_val bigint)");
+        jdbcTemplate.update("insert into t_asm_fallback(id,big_val) values(?,?)", 1L, 123L);
+
+        SqlExecutor asmExecutor = new SqlExecutor(dataSource);
+        asmExecutor.setBeanProcessor(new AsmBeanProcessor());
+        asmExecutor.afterPropertiesSet();
+
+        FallbackBigIntegerEntity entity = asmExecutor.queryById(1L, FallbackBigIntegerEntity.class);
+        assertEquals(Long.valueOf(1L), entity.getId());
+        assertEquals(BigInteger.valueOf(123L), entity.getBigVal());
+    }
+
+    private static DataSource proxyDataSource(String productName) {
+        return (DataSource) Proxy.newProxyInstance(SqlExecutorTest.class.getClassLoader(),
+                new Class<?>[]{DataSource.class}, (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName())) {
+                        return proxyConnection(productName);
+                    }
+                    return defaultValue(method.getReturnType());
+                });
+    }
+
+    private static Connection proxyConnection(String productName) {
+        DatabaseMetaData metaData = (DatabaseMetaData) Proxy.newProxyInstance(
+                SqlExecutorTest.class.getClassLoader(), new Class<?>[]{DatabaseMetaData.class},
+                (proxy, method, args) -> {
+                    if ("getDatabaseProductName".equals(method.getName())) {
+                        return productName;
+                    }
+                    return defaultValue(method.getReturnType());
+                });
+        return (Connection) Proxy.newProxyInstance(SqlExecutorTest.class.getClassLoader(),
+                new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                    if ("getMetaData".equals(method.getName())) {
+                        return metaData;
+                    }
+                    return defaultValue(method.getReturnType());
+                });
+    }
+
+    private static DataSource failingDataSource() {
+        return (DataSource) Proxy.newProxyInstance(SqlExecutorTest.class.getClassLoader(),
+                new Class<?>[]{DataSource.class}, (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName())) {
+                        throw new SQLException("connection refused");
+                    }
+                    return defaultValue(method.getReturnType());
+                });
+    }
+
+    private static Object defaultValue(Class<?> type) {
+        if (!type.isPrimitive() || type == void.class) {
+            return null;
+        }
+        if (type == boolean.class) {
+            return false;
+        }
+        if (type == long.class) {
+            return 0L;
+        }
+        if (type == int.class) {
+            return 0;
+        }
+        if (type == short.class) {
+            return (short) 0;
+        }
+        if (type == byte.class) {
+            return (byte) 0;
+        }
+        if (type == float.class) {
+            return 0F;
+        }
+        if (type == double.class) {
+            return 0D;
+        }
+        if (type == char.class) {
+            return '\0';
+        }
+        return null;
+    }
+
     private static UserAccount newUser(Long id, String name) {
         UserAccount user = new UserAccount();
         user.setId(id);
@@ -932,6 +1225,126 @@ class SqlExecutorTest {
         public FluentEntity value(String value) {
             this.value = value;
             return this;
+        }
+    }
+
+    @Data
+    @Table("t_user_tag")
+    public static class NonListMultiValue {
+
+        @Column(name = "id", type = ColumnType.ID)
+        private Long id;
+
+        @Column(name = "tag", type = ColumnType.MULTI_VALUE)
+        private String tag;
+    }
+
+    @Data
+    @Table("t_user_tag")
+    public static class MissingForeignKeyMultiValue {
+
+        @Column(name = "id")
+        private Long rowId;
+
+        @Column(name = "fk", type = ColumnType.ID)
+        private Long foreignKey;
+
+        @Column(name = "tag", type = ColumnType.MULTI_VALUE)
+        private List<String> tags;
+    }
+
+    @Data
+    @Table("t_user")
+    public static class MissingSubTableMultiValue {
+
+        @Column(name = "id", type = ColumnType.ID)
+        private Long id;
+        private String name;
+
+        @Column(name = "tag", type = ColumnType.MULTI_VALUE)
+        @MultiColumn(table = "t_missing_mv_table")
+        private List<String> tags;
+    }
+
+    @Data
+    @Table("t_user_tag")
+    public static class TagOnlyUser {
+
+        @Column(name = "fk", type = ColumnType.ID)
+        private Long id;
+
+        @Column(name = "tag", type = ColumnType.MULTI_VALUE)
+        @MultiColumn(table = "t_user_tag", key = "id", fk = "fk", idx = "idx")
+        private List<String> tags;
+    }
+
+    @Table("t_user")
+    public static class NoDefaultCtorUser {
+
+        private Long id;
+        private String name;
+
+        public NoDefaultCtorUser(Long id, String name) {
+            this.id = id;
+            this.name = name;
+        }
+    }
+
+    @Data
+    @Table("t_user")
+    public static class PrimitiveAgeUser {
+
+        @Column(name = "id", type = ColumnType.ID)
+        private Long id;
+        private String name;
+        private int age;
+    }
+
+    @Data
+    @Table("t_asm_fallback")
+    public static class FallbackBigIntegerEntity {
+
+        @Column(name = "id", type = ColumnType.ID)
+        private Long id;
+
+        @Column(name = "big_val")
+        private BigInteger bigVal;
+    }
+
+    @Table("t_asm_types")
+    public static class AsmTimeEntity {
+
+        @Column(name = "id", type = ColumnType.ID)
+        private Long id;
+
+        @Column(name = "local_time")
+        private LocalTime localTime;
+
+        @Column(name = "active")
+        private boolean isActive;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(Long id) {
+            this.id = id;
+        }
+
+        public LocalTime getLocalTime() {
+            return localTime;
+        }
+
+        public void setLocalTime(LocalTime localTime) {
+            this.localTime = localTime;
+        }
+
+        public boolean isActive() {
+            return isActive;
+        }
+
+        public void setActive(boolean active) {
+            isActive = active;
         }
     }
 }

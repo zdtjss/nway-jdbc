@@ -3,6 +3,9 @@ package com.nway.spring.jdbc.pagination;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+import java.util.Collections;
+
 class PaginationSupportTest {
 
     private static final String SQL = "select id from t_user order by id";
@@ -68,5 +71,55 @@ class PaginationSupportTest {
         Assertions.assertEquals("changed", page.getSql());
         Assertions.assertEquals(3L, page.getFirstParam());
         Assertions.assertEquals(4L, page.getSecondParam());
+    }
+
+    @Test
+    void pageCalculatesPageCountForExactAndRemainderTotals() {
+
+        Page<String> exact = new Page<>(Arrays.asList("a", "b"), 4, 2, 2);
+        Assertions.assertEquals(4, exact.getTotal());
+        Assertions.assertEquals(4, exact.getTotalCount());
+        Assertions.assertEquals(2, exact.getPageCount());
+        Assertions.assertEquals(2, exact.getCurrentPage());
+        Assertions.assertEquals(2, exact.getPageSize());
+        Assertions.assertEquals(Arrays.asList("a", "b"), exact.getPageData());
+
+        Page<String> remainder = new Page<>(Collections.singletonList("a"), 5, 1, 2);
+        Assertions.assertEquals(3, remainder.getPageCount());
+
+        Page<String> empty = new Page<>(Collections.emptyList(), 0, 1, 10);
+        Assertions.assertEquals(0, empty.getPageCount());
+
+        Page<String> noPageSize = new Page<>(Collections.emptyList(), 5, 1, 0);
+        Assertions.assertEquals(0, noPageSize.getPageCount());
+    }
+
+    @Test
+    void pageSupportsBeanAccessorsAndToString() {
+
+        Page<String> page = new Page<>();
+        page.setPageData(Collections.singletonList("a"));
+        page.setTotal(3);
+        page.setPageSize(2);
+        page.setPageCount(2);
+        page.setCurrentPage(1);
+
+        Assertions.assertEquals(3, page.getTotal());
+        Assertions.assertEquals(3, page.getTotalCount());
+        Assertions.assertEquals(2, page.getPageSize());
+        Assertions.assertEquals(2, page.getPageCount());
+        Assertions.assertEquals(1, page.getCurrentPage());
+        Assertions.assertEquals(Collections.singletonList("a"), page.getPageData());
+
+        String text = page.toString();
+        Assertions.assertTrue(text.contains("totalCount=3"));
+        Assertions.assertTrue(text.contains("pageCount=2"));
+        Assertions.assertTrue(text.contains("currentPage=1"));
+        Assertions.assertTrue(text.contains("pageSize=2"));
+        Assertions.assertTrue(text.contains("[a]"));
+
+        Page<String> simple = new Page<>(20, 3);
+        Assertions.assertEquals(20, simple.getPageSize());
+        Assertions.assertEquals(3, simple.getCurrentPage());
     }
 }
