@@ -1,7 +1,7 @@
 name: Release to Maven Central
 
 # 触发方式：
-#   1. 推送形如 v1.7.7 的 tag（tag 必须与 pom.xml 的 version 一致）
+#   1. 推送形如 v1.7.8 的 tag（tag 必须与 pom.xml 的 version 一致）
 #   2. 手动运行，可选 dry run（只构建 + 签名，不上传）
 on:
   push:

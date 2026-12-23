@@ -20,11 +20,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.IncorrectResultSizeDataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.math.BigDecimal;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -411,6 +413,32 @@ class SqlExecutorTest {
     }
 
     @Test
+    void queryPageRejectsOffsetOverflow() {
+        assertThrows(IllegalArgumentException.class,
+                () -> executor.queryPage(SQL.query(UserAccount.class), Integer.MAX_VALUE, 2));
+    }
+
+    @Test
+    void countThrowsWhenTotalExceedsIntRange() {
+        SqlExecutor hugeCountExecutor = new SqlExecutor(dataSource);
+        hugeCountExecutor.setJdbcTemplate(new JdbcTemplate(dataSource) {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> T query(String sql, Object[] args, int[] argTypes, ResultSetExtractor<T> rse) {
+                if (sql.startsWith("select count(*)")) {
+                    return (T) Long.valueOf((long) Integer.MAX_VALUE + 1L);
+                }
+                return super.query(sql, args, argTypes, rse);
+            }
+        });
+        hugeCountExecutor.afterPropertiesSet();
+
+        assertThrows(SqlBuilderException.class, () -> hugeCountExecutor.count(SQL.query(UserAccount.class)));
+        assertThrows(SqlBuilderException.class,
+                () -> hugeCountExecutor.queryPage(SQL.query(UserAccount.class), 1, 10));
+    }
+
+    @Test
     void mapPaginationCountSupportsGroupDistinctAndOrderByFunctions() {
         Page<Map<String, Object>> ordered = executor.queryPage(
                 "select * from t_user order by lower(name)", null, 1, 2);
@@ -511,6 +539,103 @@ class SqlExecutorTest {
         List<String> tags = jdbcTemplate.queryForList(
                 "select tag from t_user_tag where fk = 999 order by idx", String.class);
         assertEquals(Collections.singletonList("old-tag"), tags);
+    }
+
+    @Test
+    void updateByIdSavesMultiValueWhenAffectedRowsZeroButRowExists() {
+        SqlExecutor zeroAffectedExecutor = new SqlExecutor(dataSource);
+        zeroAffectedExecutor.setJdbcTemplate(new JdbcTemplate(dataSource) {
+            @Override
+            public int update(String sql, Object... args) {
+                int rows = super.update(sql, args);
+                // 模拟 MySQL useAffectedRows=true：值未变化时返回 0
+                return sql.startsWith("update t_user ") ? 0 : rows;
+            }
+        });
+        zeroAffectedExecutor.afterPropertiesSet();
+
+        UserAccount existing = newUser(1L, "name1");
+        existing.setTags(Collections.singletonList("no-change-tag"));
+        assertEquals(0, zeroAffectedExecutor.updateById(existing));
+
+        assertEquals(Collections.singletonList("no-change-tag"),
+                zeroAffectedExecutor.queryById(1L, UserAccount.class, "tag").getTags());
+    }
+
+    @Test
+    void batchUpdateByIdSkipsMultiValueForMissingMainRows() {
+        UserAccount existing = newUser(1L, "exists-batch");
+        existing.setTags(Collections.singletonList("existing-tag"));
+        UserAccount missing = newUser(999L, "missing-batch");
+        missing.setTags(Collections.singletonList("missing-tag"));
+
+        assertEquals(1, executor.batchUpdateById(Arrays.asList(existing, missing)));
+
+        assertEquals(Collections.singletonList("existing-tag"),
+                executor.queryById(1L, UserAccount.class, "tag").getTags());
+        assertEquals(0, jdbcTemplate.queryForObject(
+                "select count(*) from t_user_tag where fk = 999", Integer.class));
+    }
+
+    @Test
+    void batchUpdateByIdVerifiesSuccessNoInfoRowsByPrimaryKey() {
+        SqlExecutor noInfoExecutor = new SqlExecutor(dataSource);
+        noInfoExecutor.setJdbcTemplate(new JdbcTemplate(dataSource) {
+            @Override
+            public int[] batchUpdate(String sql, List<Object[]> batchArgs, int[] argTypes) {
+                int[] results = super.batchUpdate(sql, batchArgs, argTypes);
+                int[] noInfo = new int[results.length];
+                Arrays.fill(noInfo, Statement.SUCCESS_NO_INFO);
+                return noInfo;
+            }
+        });
+        noInfoExecutor.afterPropertiesSet();
+
+        UserAccount existing = newUser(1L, "noinfo-exists");
+        existing.setTags(Collections.singletonList("noinfo-tag"));
+        UserAccount missing = newUser(999L, "noinfo-missing");
+        missing.setTags(Collections.singletonList("noinfo-orphan"));
+
+        assertEquals(2, noInfoExecutor.batchUpdateById(Arrays.asList(existing, missing)));
+
+        assertEquals(Collections.singletonList("noinfo-tag"),
+                noInfoExecutor.queryById(1L, UserAccount.class, "tag").getTags());
+        assertEquals(0, jdbcTemplate.queryForObject(
+                "select count(*) from t_user_tag where fk = 999", Integer.class));
+    }
+
+    @Test
+    void batchUpdateWithNonIdConditionDoesNotRewriteUnmatchedMultiValue() {
+        UserAccount matched = newUser(1L, "cond-matched");
+        matched.setStatus(1);
+        matched.setTags(Collections.singletonList("matched-tag"));
+        UserAccount unmatched = newUser(2L, "cond-unmatched");
+        unmatched.setStatus(9);
+        unmatched.setTags(Collections.singletonList("unmatched-tag"));
+
+        BatchUpdateBuilder builder = SQL.batchUpdate(UserAccount.class)
+                .addCondition(UserAccount::getStatus, SqlOperator.EQ)
+                .use(Arrays.asList(matched, unmatched));
+        assertTrue(executor.batchUpdate(builder) > 0);
+
+        assertEquals(Collections.singletonList("matched-tag"),
+                executor.queryById(1L, UserAccount.class, "tag").getTags());
+        assertEquals(0, jdbcTemplate.queryForObject(
+                "select count(*) from t_user_tag where fk = 2", Integer.class));
+    }
+
+    @Test
+    void batchUpdateByIdConditionSkipsOrphanMultiValue() {
+        UserAccount missing = newUser(999L, "missing-batch");
+        missing.setTags(Collections.singletonList("orphan-tag"));
+        BatchUpdateBuilder builder = SQL.batchUpdate(UserAccount.class)
+                .columns(UserAccount::getName)
+                .addCondition(UserAccount::getId, SqlOperator.EQ)
+                .use(Collections.singletonList(missing));
+
+        assertEquals(0, executor.batchUpdate(builder));
+        assertEquals(0, jdbcTemplate.queryForObject(
+                "select count(*) from t_user_tag where fk = 999", Integer.class));
     }
 
     @Test

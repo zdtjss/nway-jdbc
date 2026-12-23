@@ -21,7 +21,7 @@ public final class MysqlPaginationSupport implements PaginationSupport {
             throw new IllegalArgumentException("页数或页面数据量应该大于零");
         }
         long limit = (long) (page - 1) * pageSize;
-        return new PageDialect(sql + " LIMIT ?,?", limit, pageSize);
+        return new PageDialect(sql + " LIMIT ?,?", PageDialect.toIntParam(limit, page, pageSize), pageSize);
     }
 
 }

@@ -215,6 +215,22 @@ public class BatchUpdateBuilder implements ISqlBuilder {
         return Collections.unmodifiableList(columnNameList);
     }
 
+    /**
+     * 更新条件是否全部为主键等值条件，用于判断 0 行结果能否按主键回查区分「行不存在」与「值未变化」
+     */
+    public boolean isConditionOnId() {
+        if (whereCondList.isEmpty()) {
+            return false;
+        }
+        String idColumn = SqlBuilderUtils.getIdName(beanClass);
+        for (CondExp condExp : whereCondList) {
+            if (!idColumn.equals(condExp.column) || !SqlOperator.EQ.getOperator().equals(condExp.operator)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private List<String> getColumnNameList(EntityInfo entityInfo) {
         List<String> columnList;
         if (!columnNameList.isEmpty()) {

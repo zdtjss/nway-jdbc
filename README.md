@@ -6,7 +6,7 @@ Nway JDBC 是一个面向 Spring 项目的轻量单表持久层工具：给实�
 [![Java](https://img.shields.io/badge/Java-8%2B-orange)](https://github.com/zdtjss/nway-jdbc)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-> 项目自 2014 年持续演进，当前版本 1.7.6，处于稳定维护阶段。更新以问题修复与兼容性改进为主，欢迎通过 Issue 反馈问题或需求。
+> 项目自 2014 年持续演进，当前版本 1.7.8，处于稳定维护阶段。更新以问题修复与兼容性改进为主，欢迎通过 Issue 反馈问题或需求。
 
 ## 快速了解
 
@@ -72,14 +72,14 @@ Maven：
 <dependency>
     <groupId>com.github.zdtjss</groupId>
     <artifactId>nway-jdbc</artifactId>
-    <version>1.7.6</version>
+    <version>1.7.8</version>
 </dependency>
 ```
 
 Gradle：
 
 ```groovy
-implementation 'com.github.zdtjss:nway-jdbc:1.7.6'
+implementation 'com.github.zdtjss:nway-jdbc:1.7.8'
 ```
 
 ### 2. 配置 SqlExecutor

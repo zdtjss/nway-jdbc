@@ -74,7 +74,7 @@ import java.util.stream.Collectors;
 public class SqlExecutor implements InitializingBean {
 
     private final Log logger = LogFactory.getLog(getClass());
-    private PaginationSupport paginationSupport;
+    private volatile PaginationSupport paginationSupport;
     private JdbcTemplate jdbcTemplate;
     private DataSource dataSource;
     private BeanProcessor beanProcessor;
@@ -173,11 +173,23 @@ public class SqlExecutor implements InitializingBean {
             return 0;
         }
         int count = update(sqlBuilder);
-        // 主表未更新成功时不写子表，避免产生孤儿数据
-        if (count > 0) {
+        // 主表未更新成功时不写子表，避免产生孤儿数据；
+        // 受影响行数为 0 还可能是数据未变化（如 MySQL useAffectedRows=true），需要用主键存在性兜底
+        if (count > 0 || (hasSelectedMultiValue(beanClass, columns) && existById(beanClass, id))) {
             saveMultiValue(beanClass, Collections.singletonList(obj), columns, true);
         }
         return count;
+    }
+
+    /**
+     * 按主键判断数据是否存在，用于区分「主表行不存在」与「更新未改变任何值」。
+     * <p>
+     * 直接走 count 查询，不依赖分页方言，避免未配置分页的数据库在 0 行更新时报错
+     */
+    private boolean existById(Class<?> beanClass, Object id) {
+        String idName = SqlBuilderUtils.getIdName(beanClass);
+        QueryBuilder queryBuilder = SQL.query(beanClass).withColumn(idName).eq(idName, id);
+        return queryCount(buildPaginationCountSql(queryBuilder.getSql()), queryBuilder.getParam().toArray()) > 0;
     }
 
     private void checkMultiValueOnlyUpdate(Class<?> beanClass, String[] columns) {
@@ -255,9 +267,14 @@ public class SqlExecutor implements InitializingBean {
         logSql(sql);
         logParams(params.toArray());
         // 先更新主表，再更新子表，避免主表失败后子表已被修改
-        int sum = sumEffect(jdbcTemplate.batchUpdate(sql, params, params.isEmpty() ? new int[0] : getSqlType((Object[]) params.get(0))));
-        if (sum > 0) {
-            saveMultiValue(beanClass, objs, columns, true);
+        int[] effects = jdbcTemplate.batchUpdate(sql, params, params.isEmpty() ? new int[0] : getSqlType((Object[]) params.get(0)));
+        int sum = sumEffect(effects);
+        // 只为主表实际命中的行写子表，避免为不存在的记录写入孤儿子表数据
+        List<?> updated = hasSelectedMultiValue(beanClass, columns)
+                ? filterExisting(beanClass, objs, effects, true)
+                : Collections.emptyList();
+        if (!updated.isEmpty()) {
+            saveMultiValue(beanClass, updated, columns, true);
         }
         if (logger.isDebugEnabled()) {
             logger.debug("rows: " + sum);
@@ -287,13 +304,19 @@ public class SqlExecutor implements InitializingBean {
         List params = sqlBuilder.getParam();
         logSql(sql);
         logParams(params.toArray());
-        int sum = sumEffect(jdbcTemplate.batchUpdate(sql, params, params.isEmpty() ? new int[0] : getSqlType((Object[]) params.get(0))));
+        int[] effects = jdbcTemplate.batchUpdate(sql, params, params.isEmpty() ? new int[0] : getSqlType((Object[]) params.get(0)));
+        int sum = sumEffect(effects);
         if (sqlBuilder instanceof BatchUpdateBuilder) {
             BatchUpdateBuilder batchUpdateBuilder = (BatchUpdateBuilder) sqlBuilder;
-            if (sum > 0) {
-                List<String> columns = batchUpdateBuilder.getColumns();
-                saveMultiValue(batchUpdateBuilder.getBeanClass(), batchUpdateBuilder.getData(),
-                        columns.isEmpty() ? null : columns.toArray(new String[0]), true);
+            List<String> columns = batchUpdateBuilder.getColumns();
+            String[] columnArr = columns.isEmpty() ? null : columns.toArray(new String[0]);
+            if (hasSelectedMultiValue(batchUpdateBuilder.getBeanClass(), columnArr)) {
+                // 只为主表实际命中的行写子表，避免为不存在的记录写入孤儿子表数据
+                List<?> updated = filterExisting(batchUpdateBuilder.getBeanClass(), batchUpdateBuilder.getData(),
+                        effects, batchUpdateBuilder.isConditionOnId());
+                if (!updated.isEmpty()) {
+                    saveMultiValue(batchUpdateBuilder.getBeanClass(), updated, columnArr, true);
+                }
             }
         }
         if (logger.isDebugEnabled()) {
@@ -571,7 +594,7 @@ public class SqlExecutor implements InitializingBean {
         List<T> item = new ArrayList<>();
 
         String countSql = buildPaginationCountSql(sql);
-        long totalCount = queryCount(countSql, params);
+        int totalCount = toIntCount(queryCount(countSql, params));
 
         if (totalCount != 0) {
             PageDialect pageDialect = getPaginationSupport().buildPaginationSql(sql, page, pageSize);
@@ -608,7 +631,7 @@ public class SqlExecutor implements InitializingBean {
 
         String countSql = buildPaginationCountSql(sql);
 
-        long totalCount = queryCount(countSql, params);
+        int totalCount = toIntCount(queryCount(countSql, params));
 
         if (totalCount != 0) {
             PageDialect pageDialect = getPaginationSupport().buildPaginationSql(sql, page, pageSize);
@@ -629,13 +652,27 @@ public class SqlExecutor implements InitializingBean {
      * @return 符合条件的数据量
      * @throws DataAccessException 数据访问异常
      */
-    public long count(ISqlBuilder queryBuilder) throws DataAccessException {
+    public int count(ISqlBuilder queryBuilder) throws DataAccessException {
         String sql = buildPaginationCountSql(queryBuilder.getSql());
         Object[] params = queryBuilder.getParam().toArray();
         logSql(sql);
         logParams(params);
         Long count = jdbcTemplate.query(sql, params, getSqlType(params), new LongResultSetExtractor(sql));
-        return count == null ? 0L : count;
+        return toIntCount(count == null ? 0L : count);
+    }
+
+    /**
+     * 总数以 int 返回，超出 int 上限时明确提示，避免静默溢出成负数或错误页数
+     *
+     * @param count 数据库返回的总数
+     * @return int 范围的总数
+     */
+    private int toIntCount(long count) {
+        if (count > Integer.MAX_VALUE) {
+            throw new SqlBuilderException("查询结果总数 " + count + " 超出 int 上限 " + Integer.MAX_VALUE
+                    + "，分页总数无法表示，请缩小查询范围或改用原生 SQL 自行统计或优化表设计");
+        }
+        return (int) count;
     }
 
     /**
@@ -1106,6 +1143,74 @@ public class SqlExecutor implements InitializingBean {
             }
         }
         return sum;
+    }
+
+    /**
+     * 按批处理的逐行结果筛选出主表确实存在的对象。
+     * <p>
+     * 影响行数大于 0 直接保留；报告 0 行或 SUCCESS_NO_INFO（驱动未返回具体行数）时，
+     * 若更新条件为主键则按主键存在性区分「行不存在」与「值未变化」；
+     * 非主键条件无法用主键回查，0 行视为未命中，SUCCESS_NO_INFO 按旧行为保留；执行失败的行丢弃。
+     */
+    private List<Object> filterExisting(Class<?> beanClass, List<?> data, int[] effects, boolean conditionOnId) {
+        List<Object> existing = new ArrayList<>(data.size());
+        if (effects == null) {
+            return existing;
+        }
+        List<Object> unknown = new ArrayList<>(data.size());
+        int size = Math.min(data.size(), effects.length);
+        for (int i = 0; i < size; i++) {
+            int effect = effects[i];
+            if (effect > 0) {
+                existing.add(data.get(i));
+            } else if (effect == 0) {
+                if (conditionOnId) {
+                    unknown.add(data.get(i));
+                }
+            } else if (effect == Statement.SUCCESS_NO_INFO) {
+                if (conditionOnId) {
+                    unknown.add(data.get(i));
+                } else {
+                    existing.add(data.get(i));
+                }
+            }
+        }
+        if (!unknown.isEmpty()) {
+            Set<String> existingIds = queryExistingIds(beanClass, unknown);
+            for (Object bean : unknown) {
+                if (existingIds.contains(idKey(beanClass, bean))) {
+                    existing.add(bean);
+                }
+            }
+        }
+        return existing;
+    }
+
+    /**
+     * 一次查询判断这批数据的主键在表中是否存在
+     */
+    private Set<String> queryExistingIds(Class<?> beanClass, List<?> beans) {
+        String idName = SqlBuilderUtils.getIdName(beanClass);
+        List<Serializable> ids = new ArrayList<>(beans.size());
+        for (Object bean : beans) {
+            Object id = SqlBuilderUtils.getIdValue(beanClass, bean);
+            if (id instanceof Serializable) {
+                ids.add((Serializable) id);
+            }
+        }
+        if (ids.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<String> existing = new HashSet<>(ids.size());
+        for (Object row : queryList(SQL.query(beanClass).withColumn(idName).in(idName, ids))) {
+            existing.add(idKey(beanClass, row));
+        }
+        return existing;
+    }
+
+    private String idKey(Class<?> beanClass, Object bean) {
+        Object id = SqlBuilderUtils.getIdValue(beanClass, bean);
+        return id == null ? "" : String.valueOf(id);
     }
 
     private void logSql(String sql) {

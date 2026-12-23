@@ -44,17 +44,26 @@ class PaginationSupportTest {
     }
 
     @Test
+    void paginationRejectsOffsetOverflow() {
+
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new MysqlPaginationSupport().buildPaginationSql(SQL, Integer.MAX_VALUE, 2));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new OraclePaginationSupport().buildPaginationSql(SQL, Integer.MAX_VALUE, 2));
+    }
+
+    @Test
     void pageDialectSupportsPropertyAccess() {
 
-        PageDialect page = new PageDialect("sql", 1L, 2L);
+        PageDialect page = new PageDialect("sql", 1, 2);
 
         Assertions.assertEquals("sql", page.getSql());
         Assertions.assertEquals(1L, page.getFirstParam());
         Assertions.assertEquals(2L, page.getSecondParam());
 
         page.setSql("changed");
-        page.setFirstParam(3L);
-        page.setSecondParam(4L);
+        page.setFirstParam(3);
+        page.setSecondParam(4);
 
         Assertions.assertEquals("changed", page.getSql());
         Assertions.assertEquals(3L, page.getFirstParam());

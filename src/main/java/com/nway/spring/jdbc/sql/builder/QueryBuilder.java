@@ -284,41 +284,51 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
                     .append(" from ").append(getTableName());
         }
 
-        if (!selectMultiParamMap.isEmpty() && !multiConditionInited) {
-            multiConditionInited = true;
-            Map<String, MultiValueColumnInfo> mvColMap = new HashMap<>();
-            for (MultiValueColumnInfo columnInfo : SqlBuilderUtils.getEntityInfo(getBeanClass()).getMultiValue()) {
-                mvColMap.put(columnInfo.getColumnName(), columnInfo);
-            }
-
-            // 主表别名，exists 子查询中引用
+        if (!selectMultiParamMap.isEmpty()) {
+            // 主表别名，exists 子查询中引用；每次生成 SELECT 都必须输出，与已追加的 exists 条件保持一致
             sql.append(" t0");
-            String mainIdColumn = SqlBuilderUtils.getIdName(getBeanClass());
-            int aliasIdx = 1;
-            for (Map.Entry<String, Collection<?>> entry : selectMultiParamMap.entrySet()) {
-                String alias = "t" + aliasIdx++;
-                MultiValueColumnInfo multiValueColumnInfo = mvColMap.get(entry.getKey());
-                if (multiValueColumnInfo == null) {
-                    throw new SqlBuilderException("字段 " + entry.getKey() + " 不是单字段多值字段，不能使用 mvIn");
-                }
-                StringBuilder exists = new StringBuilder(64)
-                        .append("exists (select 1 from ").append(multiValueColumnInfo.getTable()).append(' ').append(alias)
-                        .append(" where ").append(alias).append('.').append(multiValueColumnInfo.getFk())
-                        .append(" = t0.").append(mainIdColumn)
-                        .append(" and ").append(alias).append('.').append(entry.getKey()).append(" in (");
-                int paramSize = entry.getValue().size();
-                for (int i = 0; i < paramSize; i++) {
-                    exists.append('?');
-                    if (i < paramSize - 1) {
-                        exists.append(',');
-                    }
-                }
-                exists.append("))");
-                appendCondition(new WhereCondition(exists.toString(), entry.getValue()));
-            }
+            appendMultiValueConditions();
         }
 
         return sql.toString();
+    }
+
+    /**
+     * 追加 mvIn 生成的 exists 条件，只追加一次，避免 getSql 多次调用时重复累积条件与参数
+     */
+    private void appendMultiValueConditions() {
+        if (multiConditionInited) {
+            return;
+        }
+        multiConditionInited = true;
+        Map<String, MultiValueColumnInfo> mvColMap = new HashMap<>();
+        for (MultiValueColumnInfo columnInfo : SqlBuilderUtils.getEntityInfo(getBeanClass()).getMultiValue()) {
+            mvColMap.put(columnInfo.getColumnName(), columnInfo);
+        }
+
+        String mainIdColumn = SqlBuilderUtils.getIdName(getBeanClass());
+        int aliasIdx = 1;
+        for (Map.Entry<String, Collection<?>> entry : selectMultiParamMap.entrySet()) {
+            String alias = "t" + aliasIdx++;
+            MultiValueColumnInfo multiValueColumnInfo = mvColMap.get(entry.getKey());
+            if (multiValueColumnInfo == null) {
+                throw new SqlBuilderException("字段 " + entry.getKey() + " 不是单字段多值字段，不能使用 mvIn");
+            }
+            StringBuilder exists = new StringBuilder(64)
+                    .append("exists (select 1 from ").append(multiValueColumnInfo.getTable()).append(' ').append(alias)
+                    .append(" where ").append(alias).append('.').append(multiValueColumnInfo.getFk())
+                    .append(" = t0.").append(mainIdColumn)
+                    .append(" and ").append(alias).append('.').append(entry.getKey()).append(" in (");
+            int paramSize = entry.getValue().size();
+            for (int i = 0; i < paramSize; i++) {
+                exists.append('?');
+                if (i < paramSize - 1) {
+                    exists.append(',');
+                }
+            }
+            exists.append("))");
+            appendCondition(new WhereCondition(exists.toString(), entry.getValue()));
+        }
     }
 
 }
