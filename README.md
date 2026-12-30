@@ -72,14 +72,14 @@ Maven：
 <dependency>
     <groupId>com.github.zdtjss</groupId>
     <artifactId>nway-jdbc</artifactId>
-    <version>1.7.8</version>
+    <version>1.7.9</version>
 </dependency>
 ```
 
 Gradle：
 
 ```groovy
-implementation 'com.github.zdtjss:nway-jdbc:1.7.8'
+implementation 'com.github.zdtjss:nway-jdbc:1.7.9'
 ```
 
 ### 2. 配置 SqlExecutor
