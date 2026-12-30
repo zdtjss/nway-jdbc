@@ -1159,11 +1159,46 @@ public class QueryBuilderTest {
                 .notBetween(ExampleEntity::getId, (Object) null, (Object) null)
                 .notBetween("pk_id", () -> null, () -> null)
                 .in(ExampleEntity::getId, Collections.emptyList())
-                .notIn(ExampleEntity::getId, Collections.emptyList());
+                .notIn(ExampleEntity::getId, Collections.emptyList())
+                .in(ExampleEntity::getId, null)
+                .notIn(ExampleEntity::getId, null)
+                .in("pk_id", null)
+                .notIn("pk_id", null)
+                .mvIn(ExampleEntity::getMv, null);
         builder.ignorePermission();
 
         Assertions.assertFalse(builder.getSql().contains(" where "));
         Assertions.assertTrue(builder.getParam().isEmpty());
+    }
+
+    @Test
+    public void inNullCollectionRespectsIgnoreInvalidDeepAndMessageContainsColumn() {
+        IllegalArgumentException inEx = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> SQL.query(ExampleEntity.class).in(ExampleEntity::getId, null));
+        Assertions.assertTrue(inEx.getMessage().contains("pk_id"));
+        Assertions.assertTrue(inEx.getMessage().contains("in"));
+
+        IllegalArgumentException notInEx = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> SQL.query(ExampleEntity.class).notIn(ExampleEntity::getId, null));
+        Assertions.assertTrue(notInEx.getMessage().contains("pk_id"));
+        Assertions.assertTrue(notInEx.getMessage().contains("notIn"));
+
+        IllegalArgumentException mvInEx = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> SQL.query(ExampleEntity.class).mvIn(ExampleEntity::getMv, null));
+        Assertions.assertTrue(mvInEx.getMessage().contains("mv"));
+        Assertions.assertTrue(mvInEx.getMessage().contains("mvIn"));
+
+        QueryBuilder ignored = SQL.query(ExampleEntity.class)
+                .ignoreInvalidDeep(true)
+                .in(ExampleEntity::getId, null)
+                .notIn(ExampleEntity::getId, null)
+                .in("pk_id", null)
+                .notIn("pk_id", null)
+                .mvIn(ExampleEntity::getMv, null);
+        ignored.ignorePermission();
+        Assertions.assertFalse(ignored.getSql().contains(" where "));
+        Assertions.assertFalse(ignored.getSql().contains("exists"));
+        Assertions.assertTrue(ignored.getParam().isEmpty());
     }
 
     @Test

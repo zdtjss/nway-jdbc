@@ -650,18 +650,18 @@ public abstract class SqlBuilder<X extends SqlBuilder<X>> implements ISqlBuilder
     /**
      * IN 条件构建：
      * <ul>
-     *   <li>null 集合抛出参数异常；</li>
+     *   <li>null 集合在 ignoreInvalid 下忽略，否则抛出参数异常（异常信息包含字段名）；</li>
      *   <li>空集合在 ignoreInvalid 下忽略，否则生成 1 = 0（notIn 为 1 = 1）；</li>
      *   <li>元素超过 {@link #IN_BATCH_SIZE} 时拆分为多个 IN 条件，兼容 Oracle 的 1000 项限制。</li>
      * </ul>
      */
     private void appendIn(String column, Collection<?> val, boolean not) {
-        if (val == null) {
-            throw new IllegalArgumentException((not ? "notIn" : "in") + " 集合参数不能为 null");
-        }
-        // 开启自动判空时，空集合/全 null 集合直接忽略
+        // 开启自动判空时，null 集合与空集合/全 null 集合一样直接忽略
         if (isInvalid(val)) {
             return;
+        }
+        if (val == null) {
+            throw new IllegalArgumentException("字段 " + column + " 的 " + (not ? "notIn" : "in") + " 集合参数不能为 null");
         }
         if (val.isEmpty()) {
             appendAnd();

@@ -82,11 +82,11 @@ public class QueryBuilder extends SqlBuilder<QueryBuilder> implements MultiValQu
         if (multiValueColumnInfo == null) {
             throw new SqlBuilderException("字段 " + column + " 不是单字段多值字段，不能使用 mvIn");
         }
-        if (params == null) {
-            throw new IllegalArgumentException("mvIn 集合参数不能为 null");
-        }
         if (isInvalid(params)) {
             return this;
+        }
+        if (params == null) {
+            throw new IllegalArgumentException("字段 " + column + " 的 mvIn 集合参数不能为 null");
         }
         if (params.isEmpty()) {
             // 空集合表示没有匹配值
